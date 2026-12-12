@@ -448,6 +448,56 @@ class SafetyGateCore(object):
             }
 
 
+MAX_FUTURE_OBS_SKEW_SEC = 0.05
+
+
+def compute_obs_age_from_payload(
+    payload,
+    now_sec,
+    future_skew_tol_sec=MAX_FUTURE_OBS_SKEW_SEC,
+):
+    # type: (Dict[str, Any], float, float) -> float
+    """Compute observation age (seconds) from a cmd_vel_auto payload without masking NaN or future stamps.
+
+    Returns float('nan') or a negative age (< 0.0) when payload timestamp data is missing,
+    non-finite, non-positive (<= 0.0), or in the future beyond future_skew_tol_sec (0.05s),
+    so SafetyGateCore.on_auto_cmd latches FAULT_LOCKED immediately.
+    """
+    if not isinstance(payload, dict):
+        return float("nan")
+
+    if "obs_age_sec" in payload and payload["obs_age_sec"] is not None:
+        try:
+            age_val = float(payload["obs_age_sec"])
+        except (TypeError, ValueError):
+            return float("nan")
+        if not math.isfinite(age_val):
+            return float("nan")
+        return age_val
+
+    if "obs_stamp" not in payload or payload["obs_stamp"] is None:
+        return -1.0
+
+    try:
+        obs_stamp = float(payload["obs_stamp"])
+        now_f = float(now_sec)
+        tol_f = max(0.0, float(future_skew_tol_sec))
+    except (TypeError, ValueError):
+        return float("nan")
+
+    if (not math.isfinite(obs_stamp)) or (not math.isfinite(now_f)) or (not math.isfinite(tol_f)):
+        return float("nan")
+    if obs_stamp <= 0.0:
+        return -1.0
+
+    raw_age = now_f - obs_stamp
+    if raw_age < 0.0:
+        if obs_stamp <= (now_f + tol_f):
+            return 0.0
+        return raw_age
+    return raw_age
+
+
 def _query_ros_cmd_vel_publishers(rosgraph_mod, topic_name):
     # type: (Any, str) -> List[str]
     try:
@@ -510,11 +560,7 @@ def run_ros_node():
         # type: (Any) -> None
         try:
             data = json.loads(msg.data)
-            if "obs_age_sec" in data:
-                obs_age = float(data["obs_age_sec"])
-            else:
-                obs_stamp = float(data.get("obs_stamp", 0.0))
-                obs_age = max(0.0, rospy.get_time() - obs_stamp)
+            obs_age = compute_obs_age_from_payload(data, rospy.get_time())
             prev_state = gate.state
             gate.on_auto_cmd(
                 v=float(data.get("v", 0.0)),

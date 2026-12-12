@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import json
+import os
 import subprocess
 import sys
 import time
@@ -8,7 +9,11 @@ from typing import Any, Dict, List, Tuple
 
 import pytest
 
-from robot_side.job_supervisor import JobSupervisorCore, parse_proc_stat_start_ticks
+from robot_side.job_supervisor import (
+    JobSupervisorCore,
+    _spawn_with_posix_detached_log_pump,
+    parse_proc_stat_start_ticks,
+)
 
 
 def _write_dummy_worker_script(script_path):
@@ -378,4 +383,113 @@ def test_stop_all_under_estop_preserves_recorder_sigint_only_isolation(tmp_path)
     assert "SIGKILL" not in results["rec-1"]["signals_sent"]
     assert results["rec-1"]["state"] == "STOPPED"
     assert results["ctrl-1"]["state"] == "STOPPED"
+
+
+def test_start_job_rejects_duplicate_alive_job_id_and_allows_restart_after_exit(tmp_path):
+    worker = _write_dummy_worker_script(tmp_path / "worker.py")
+    state_dir = tmp_path / "state"
+    sup = JobSupervisorCore(
+        state_dir=str(state_dir),
+        boot_id_fn=lambda: "boot-dup",
+        disk_free_mib_fn=lambda: 4096.0,
+    )
+
+    first = sup.start_job(
+        job_id="fixed-model",
+        role="model",
+        argv=[sys.executable, str(worker)],
+        cwd=str(tmp_path),
+        env={},
+        stop_policy="SIGINT_THEN_TERM",
+    )
+    try:
+        with pytest.raises(ValueError, match="already running"):
+            sup.start_job(
+                job_id="fixed-model",
+                role="model",
+                argv=[sys.executable, str(worker)],
+                cwd=str(tmp_path),
+                env={},
+                stop_policy="SIGINT_THEN_TERM",
+            )
+
+        # Persisted metadata must still reference the original live PID (never orphaned)
+        persisted = json.loads(
+            (state_dir / "jobs" / "fixed-model.json").read_text(encoding="utf-8")
+        )
+        assert persisted["pid"] == first["pid"]
+        assert persisted["state"] == "RUNNING"
+    finally:
+        stopped = sup.stop_job("fixed-model", estop=False)
+        assert stopped["state"] == "STOPPED"
+
+    # Once stopped, starting the same job_id again is permitted
+    restarted = sup.start_job(
+        job_id="fixed-model",
+        role="model",
+        argv=[sys.executable, str(worker), "exit_fast"],
+        cwd=str(tmp_path),
+        env={},
+        stop_policy="SIGINT_THEN_TERM",
+    )
+    assert _wait_until(
+        lambda: sup.reconcile_jobs()["fixed-model"]["state"] == "EXITED",
+        timeout_sec=3.0,
+    )
+
+    # Once naturally exited (reconciled DEAD -> EXITED), starting same job_id again also works
+    third = sup.start_job(
+        job_id="fixed-model",
+        role="model",
+        argv=[sys.executable, str(worker)],
+        cwd=str(tmp_path),
+        env={},
+        stop_policy="SIGINT_THEN_TERM",
+    )
+    try:
+        assert third["state"] == "RUNNING"
+        assert third["pid"] != restarted["pid"] or third["proc_start_ticks"] != restarted["proc_start_ticks"]
+    finally:
+        sup.stop_job("fixed-model", estop=False)
+
+
+def test_posix_detached_log_pump_closes_r_fd_and_w_fd_on_first_popen_failure(tmp_path):
+    allocated_fds = []  # type: List[int]
+    closed_fds = []  # type: List[int]
+
+    def tracked_pipe():
+        # type: () -> Tuple[int, int]
+        r_fd, w_fd = os.pipe()
+        allocated_fds.extend([r_fd, w_fd])
+        return (r_fd, w_fd)
+
+    def tracked_close(fd):
+        # type: (int) -> None
+        closed_fds.append(fd)
+        os.close(fd)
+
+    def failing_first_popen(*args, **kwargs):
+        # type: (*Any, **Any) -> Any
+        raise FileNotFoundError("simulated missing binary on first Popen")
+
+    with pytest.raises(FileNotFoundError, match="simulated missing binary"):
+        _spawn_with_posix_detached_log_pump(
+            argv_list=["/nonexistent/binary"],
+            resolved_cwd=str(tmp_path),
+            merged_env=os.environ.copy(),
+            log_path=str(tmp_path / "job.log"),
+            log_max_bytes=4096,
+            log_backups=2,
+            popen_fn=failing_first_popen,
+            pipe_fn=tracked_pipe,
+            close_fn=tracked_close,
+        )
+
+    assert len(allocated_fds) == 2
+    assert set(closed_fds) == set(allocated_fds)
+    # Confirm neither descriptor remains open in the OS fd table
+    for fd in allocated_fds:
+        with pytest.raises(OSError):
+            os.close(fd)
+
 

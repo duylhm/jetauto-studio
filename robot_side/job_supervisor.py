@@ -37,6 +37,84 @@ except ImportError:
 TERMINAL_JOB_STATES = ("STOPPED", "EXITED", "STALE")
 
 
+class DuplicateJobError(ValueError):
+    """Raised when start_job is called for a job_id whose process is still verified ALIVE."""
+
+
+def _spawn_with_posix_detached_log_pump(
+    argv_list,
+    resolved_cwd,
+    merged_env,
+    log_path,
+    log_max_bytes,
+    log_backups,
+    popen_fn=subprocess.Popen,
+    pipe_fn=os.pipe,
+    close_fn=os.close,
+):
+    # type: (List[str], str, Dict[str, str], str, int, int, Callable[..., Any], Callable[[], Tuple[int, int]], Callable[[int], None]) -> Any
+    """Spawn target job piped into a detached rotating --log-pump process without leaking pipe fds."""
+    r_fd, w_fd = pipe_fn()
+    r_fd_open = True
+    w_fd_open = True
+    proc = None
+    try:
+        try:
+            proc = popen_fn(
+                argv_list,
+                cwd=resolved_cwd,
+                env=merged_env,
+                stdin=subprocess.DEVNULL,
+                stdout=w_fd,
+                stderr=w_fd,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            close_fn(w_fd)
+            w_fd_open = False
+
+        try:
+            popen_fn(
+                [
+                    sys.executable,
+                    os.path.abspath(__file__),
+                    "--log-pump",
+                    log_path,
+                    str(log_max_bytes),
+                    str(log_backups),
+                ],
+                stdin=r_fd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            close_fn(r_fd)
+            r_fd_open = False
+
+        return proc
+    except Exception:
+        if w_fd_open:
+            try:
+                close_fn(w_fd)
+            except OSError:
+                pass
+        if r_fd_open:
+            try:
+                close_fn(r_fd)
+            except OSError:
+                pass
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+        raise
+
+
 def parse_proc_stat_start_ticks(stat_text):
     # type: (str) -> Optional[int]
     """Extract field 22 (starttime in clock ticks) from Linux /proc/<pid>/stat content.
@@ -445,39 +523,51 @@ class JobSupervisorCore(object):
         boot_id = str(self._boot_id_fn())
 
         with self._lock:
+            existing_json_path = self._job_json_path(clean_id)
+            if os.path.isfile(existing_json_path):
+                existing_rec = self._load_record(clean_id)
+                if existing_rec.get("state") not in TERMINAL_JOB_STATES:
+                    id_state, dead_rc = self._check_identity(existing_rec)
+                    if id_state == "ALIVE":
+                        raise DuplicateJobError(
+                            "Job {!r} is already running (pid={}, pgid={})".format(
+                                clean_id,
+                                existing_rec.get("pid"),
+                                existing_rec.get("pgid"),
+                            )
+                        )
+                    if id_state in ("STALE_BOOT", "STALE_TICKS"):
+                        existing_rec["state"] = "STALE"
+                        existing_rec["stale_reason"] = id_state.lower()
+                    else:
+                        existing_rec["state"] = "EXITED"
+                        existing_rec["exit_code"] = dead_rc
+                    self._live_procs.pop(clean_id, None)
+                    self._finish_log_thread(clean_id, timeout_sec=0.2)
+                    self._persist_record(existing_rec)
+                else:
+                    self._live_procs.pop(clean_id, None)
+                    self._finish_log_thread(clean_id, timeout_sec=0.2)
+            elif clean_id in self._live_procs:
+                live_proc, _, _ = self._live_procs[clean_id]
+                if live_proc.poll() is None:
+                    raise DuplicateJobError(
+                        "Job {!r} is already running (pid={})".format(
+                            clean_id, live_proc.pid
+                        )
+                    )
+                self._live_procs.pop(clean_id, None)
+                self._finish_log_thread(clean_id, timeout_sec=0.2)
+
             if detached_log_pump and os.name == "posix":
-                r_fd, w_fd = os.pipe()
-                try:
-                    proc = subprocess.Popen(
-                        argv_list,
-                        cwd=resolved_cwd,
-                        env=merged_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=w_fd,
-                        stderr=w_fd,
-                        start_new_session=True,
-                        close_fds=True,
-                    )
-                finally:
-                    os.close(w_fd)
-                try:
-                    subprocess.Popen(
-                        [
-                            sys.executable,
-                            os.path.abspath(__file__),
-                            "--log-pump",
-                            log_path,
-                            str(self._log_max_bytes),
-                            str(self._log_backups),
-                        ],
-                        stdin=r_fd,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                        close_fds=True,
-                    )
-                finally:
-                    os.close(r_fd)
+                proc = _spawn_with_posix_detached_log_pump(
+                    argv_list=argv_list,
+                    resolved_cwd=resolved_cwd,
+                    merged_env=merged_env,
+                    log_path=log_path,
+                    log_max_bytes=self._log_max_bytes,
+                    log_backups=self._log_backups,
+                )
             elif detached_log_pump:
                 log_fh = open(log_path, "ab")
                 try:

@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
+import json
+import math
+
 from robot_side import safety_constants as sc
-from robot_side.motion_safety_gate import SafetyGateCore
+from robot_side.motion_safety_gate import SafetyGateCore, compute_obs_age_from_payload
 
 
 class FakeClock(object):
@@ -207,4 +210,59 @@ def test_velocity_limits_editable_only_when_disarmed_and_within_hard_ceilings():
     assert not gate.update_limits(0.20, 0.50, config_revision=3)[0]
     gate.on_teleop_cmd(0.22, -0.55, session_epoch=1, seq=1)
     assert gate.tick() == (0.15, 0.0, -0.35)
+
+
+def test_compute_obs_age_from_payload_rejects_nan_nonpositive_and_future_obs_stamp():
+    clock = FakeClock()
+    now_sec = 1700000100.0
+
+    # 1. JSON NaN obs_stamp must NOT be clamped to 0.0; must fault gate
+    nan_payload = json.loads(
+        '{"v": 0.15, "w": 0.0, "trial_id": "t-nan", "generation_id": 1, "obs_stamp": NaN}'
+    )
+    age_nan = compute_obs_age_from_payload(nan_payload, now_sec)
+    assert not math.isfinite(age_nan)
+
+    gate = SafetyGateCore(clock_fn=clock)
+    assert gate.arm_autonomous("t-nan", 1, True, True, [])[0]
+    gate.on_auto_cmd(0.15, 0.0, "t-nan", 1, obs_age_sec=age_nan)
+    assert gate.state == "FAULT_LOCKED"
+    assert gate.tick() == (0.0, 0.0, 0.0)
+
+    # 2. Zero / negative / missing obs_stamp must fault gate
+    for bad_payload in (
+        {"obs_stamp": 0.0},
+        {"obs_stamp": -3.5},
+        {},
+    ):
+        bad_age = compute_obs_age_from_payload(bad_payload, now_sec)
+        assert (not math.isfinite(bad_age)) or bad_age < 0.0
+        assert gate.clear_latch(keys_idle=True, fault_resolved=True)[0]
+        assert gate.arm_autonomous("t-bad", 1, True, True, [])[0]
+        gate.on_auto_cmd(0.15, 0.0, "t-bad", 1, obs_age_sec=bad_age)
+        assert gate.state == "FAULT_LOCKED"
+
+    # 3. Far-future or > 0.05s future obs_stamp must NOT clamp to 0.0; must fault gate
+    for future_offset in (0.06, 50.0):
+        future_age = compute_obs_age_from_payload(
+            {"obs_stamp": now_sec + future_offset}, now_sec
+        )
+        assert future_age < 0.0
+        assert gate.clear_latch(keys_idle=True, fault_resolved=True)[0]
+        assert gate.arm_autonomous("t-fut", 1, True, True, [])[0]
+        gate.on_auto_cmd(0.15, 0.0, "t-fut", 1, obs_age_sec=future_age)
+        assert gate.state == "FAULT_LOCKED"
+
+    # 4. Tiny sub-tolerance clock jitter (<= 0.05s) clamps cleanly to 0.0, and normal age passes
+    jitter_age = compute_obs_age_from_payload({"obs_stamp": now_sec + 0.03}, now_sec)
+    assert jitter_age == 0.0
+    normal_age = compute_obs_age_from_payload({"obs_stamp": now_sec - 0.20}, now_sec)
+    assert abs(normal_age - 0.20) < 1e-6
+
+    assert gate.clear_latch(keys_idle=True, fault_resolved=True)[0]
+    assert gate.arm_autonomous("t-ok", 1, True, True, [])[0]
+    gate.on_auto_cmd(0.16, -0.10, "t-ok", 1, obs_age_sec=jitter_age)
+    assert gate.state == "ARMED_AUTONOMOUS"
+    assert gate.tick() == (0.16, 0.0, -0.10)
+
 
