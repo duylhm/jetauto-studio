@@ -46,7 +46,10 @@ class FreshnessGuard:
 
 
 def deployment_paths():
-    root = os.environ.get("VINT_DEPLOY_DIR", "/home/jetauto/visualnav-transformer/deployment")
+    root = os.environ.get("VINT_DEPLOY_DIR")
+    if not root or not root.strip() or not os.path.isdir(root):
+        raise RuntimeError("VINT_DEPLOY_DIR must name an existing deployment directory")
+    root = os.path.abspath(root)
     return dict(root=root, src=os.path.join(root, "src"),
                 robot=os.path.join(root, "config", "robot.yaml"),
                 models=os.path.join(root, "config", "models.yaml"),
@@ -66,7 +69,15 @@ def load_model_config(model_name):
     return config, os.path.join(paths["root"], entry["ckpt_path"])
 
 
-def load_vint(model_name):
+def resolve_goal_path(filename):
+    root = os.path.realpath(deployment_paths()["topomaps"])
+    path = os.path.realpath(os.path.join(root, filename))
+    if os.path.commonpath([root, path]) != root:
+        raise ValueError("Goal must be inside topomaps/images")
+    return path
+
+
+def load_vint(model_name, waypoint=2):
     """Load existing deployment utilities without imposing Torch on safety nodes."""
     config, checkpoint = load_model_config(model_name)
     sys.path.insert(0, deployment_paths()["src"])
@@ -82,7 +93,7 @@ def load_vint(model_name):
             target = transform_images(goal, config["image_size"], center_crop=False).to(device)
             distances, waypoints = model(obs, target)
             trajectory = waypoints[0].detach().cpu().numpy()
-            return trajectory[0].tolist()
+            return trajectory[waypoint].tolist()
     return config, infer
 
 

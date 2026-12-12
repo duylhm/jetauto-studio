@@ -31,9 +31,15 @@ processes:
     role: model
     interpreter: /usr/bin/python3
     cwd: /home/jetauto/jetauto_studio_agent
-    env: {VINT_DEPLOY_DIR: /home/jetauto/visualnav-transformer/deployment}
-    argv: [vint_short_runner.py, --model, "{model}", --goal, "{goal}", --trial-id, "{trial_id}", --generation-id, "{generation_id}"]
-    readiness: {type: ros_status_ack, topic: /jetauto_studio/runner_status, timeout_sec: 120}
+    env:
+      VINT_DEPLOY_DIR: /home/jetauto/visualnav-transformer/deployment
+      LD_PRELOAD: /usr/lib/aarch64-linux-gnu/libgomp.so.1
+      MPLCONFIGDIR: /tmp/mpl_cache
+      ROS_MASTER_URI: http://127.0.0.1:11311
+      ROS_HOSTNAME: "127.0.0.1"
+      PYTHONUNBUFFERED: "1"
+    argv: [vint_short_runner.py, --model, "{param.model}", --goal, "{param.goal}", --waypoint, "{param.waypoint}", --close-threshold, "{param.close_threshold}", --confirm-frames, "{param.confirm_frames}"]
+    readiness: {type: ros_status_ack, topic: /jetauto_studio/runner_status, timeout_sec: 180}
     stop_policy: SIGINT_THEN_TERM
     stop_order: 1
   - id: safe_controller
@@ -41,16 +47,27 @@ processes:
     depends_on: [vint_model]
     interpreter: /usr/bin/python3
     cwd: /home/jetauto/jetauto_studio_agent
+    env:
+      VINT_DEPLOY_DIR: /home/jetauto/visualnav-transformer/deployment
+      LD_PRELOAD: /usr/lib/aarch64-linux-gnu/libgomp.so.1
+      MPLCONFIGDIR: /tmp/mpl_cache
+      ROS_MASTER_URI: http://127.0.0.1:11311
+      ROS_HOSTNAME: "127.0.0.1"
+      PYTHONUNBUFFERED: "1"
     argv: [pd_controller_safe.py]
     readiness: {type: ros_node_alive, node: /JETAUTO_PD_CONTROLLER, timeout_sec: 10}
     stop_policy: SIGINT_THEN_TERM
     stop_order: 0
 parameters:
-  - {key: model, label: Model, widget: text, default: vint, required: true}
+  - {key: model, label: Model, widget: select_dynamic, source: "robot:vint_models_yaml", default: vint, required: true}
   - key: goal
     label: Goal image
     widget: robot_file
-    default: topomaps/images/goal.png
-    root: /home/jetauto/visualnav-transformer/deployment
-    allowed_extensions: [.png]
+    default: short_01_goal.png
+    root: /home/jetauto/visualnav-transformer/deployment/topomaps/images
+    allowed_extensions: [.png, .jpg]
+    action_button: {label: "Chụp ảnh đích", endpoint: /api/robot/capture-goal}
     required: true
+  - {key: waypoint, label: Waypoint Index, widget: integer, min: 0, max: 4, default: 2}
+  - {key: close_threshold, label: Close Threshold, widget: number, min: 0.5, max: 10.0, step: 0.1, default: 2.5}
+  - {key: confirm_frames, label: Confirm Frames, widget: integer, min: 1, max: 5, default: 2}

@@ -3,16 +3,15 @@ import argparse
 from collections import deque
 import json
 import math
-import os
 import threading
 import time
 
 try:
-    from .vint_core import FreshnessGuard, deployment_paths, load_vint, capture_goal
+    from .vint_core import FreshnessGuard, deployment_paths, load_vint, capture_goal, resolve_goal_path
     from .safety_constants import (MAX_V, DEFAULT_FRAME_RATE_HZ, CAMERA_MIN_HZ,
                                   TOPIC_CAMERA_RGB, TOPIC_RUNNER_STATUS, TOPIC_WAYPOINT, TOPIC_SAFETY_CMD)
 except ImportError:
-    from vint_core import FreshnessGuard, deployment_paths, load_vint, capture_goal
+    from vint_core import FreshnessGuard, deployment_paths, load_vint, capture_goal, resolve_goal_path
     from safety_constants import (MAX_V, DEFAULT_FRAME_RATE_HZ, CAMERA_MIN_HZ,
                                   TOPIC_CAMERA_RGB, TOPIC_RUNNER_STATUS, TOPIC_WAYPOINT, TOPIC_SAFETY_CMD)
 
@@ -84,8 +83,19 @@ class ShortHorizonRunner:
                 return
             # Retain capture age present at receipt; never reset age on ROS delivery.
             self.context.append((image, header_stamp_sec, arrival, header_age_sec))
-            self.arrivals.append(arrival)
+            self.arrivals.append((arrival, header_stamp_sec))
             self.tracker.on_context_len(len(self.context))
+
+    def camera_rate_proven(self, now):
+        # Five distinct frames, with both receipt and capture cadence >= 5 Hz.
+        # Including the gap to now prevents old evidence surviving inference stalls.
+        recent = [item for item in self.arrivals if now - 1.0 < item[0] <= now]
+        if len(recent) < 5:
+            return False
+        first, last = recent[-5], recent[-1]
+        max_span = 4.0 / CAMERA_MIN_HZ
+        return (0 < last[0] - first[0] <= max_span + 1e-9 and
+                0 < last[1] - first[1] <= max_span + 1e-9)
 
     def step(self):
         with self.lock:
@@ -102,12 +112,10 @@ class ShortHorizonRunner:
             if not ok:
                 self.fail(reason)
                 return None
-            # A sliding one-second window includes gaps after the last callback.
-            if now - self.started >= 1.0:
-                hz = sum(1 for t in self.arrivals if now - 1.0 < t <= now)
-                if hz < CAMERA_MIN_HZ:
+            if not self.camera_rate_proven(now):
+                if now - self.started >= 1.0:
                     self.fail("camera rate below 5.0 Hz")
-                    return None
+                return None
             if len(self.context) <= self.tracker.context_size or stamp == self.last_used_stamp:
                 return None
             context = [item[0] for item in self.context]
@@ -124,7 +132,7 @@ class ShortHorizonRunner:
             if self.fault or not ok:
                 self.fail(reason)
                 return None
-            if now - self.started >= 1.0 and sum(1 for t in self.arrivals if now - 1.0 < t <= now) < CAMERA_MIN_HZ:
+            if not self.camera_rate_proven(now):
                 self.fail("camera rate below 5.0 Hz after inference")
                 return None
             try:
@@ -146,16 +154,26 @@ class ShortHorizonRunner:
             return pkt
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="vint")
     parser.add_argument("--goal")
     parser.add_argument("--capture-goal")
-    parser.add_argument("--trial-id", required=True)
-    parser.add_argument("--generation-id", type=int, required=True)
-    args = parser.parse_args()
+    parser.add_argument("--waypoint", type=int, choices=range(5), default=2)
+    parser.add_argument("--close-threshold", type=float, default=2.5)
+    parser.add_argument("--confirm-frames", type=int, choices=range(1, 6), default=2)
+    parser.add_argument("--trial-id", default="")
+    parser.add_argument("--generation-id", type=int, default=0)
+    args = parser.parse_args(argv)
     if not args.goal and not args.capture_goal:
         parser.error("--goal or --capture-goal is required")
+    if not 0.5 <= args.close_threshold <= 10.0:
+        parser.error("--close-threshold must be between 0.5 and 10.0")
+    return args
+
+
+def main():
+    args = parse_args()
     import rospy
     from sensor_msgs.msg import Image
     from std_msgs.msg import String
@@ -181,8 +199,8 @@ def main():
             return
         with open(deployment_paths()["robot"]) as stream:
             robot = yaml.safe_load(stream)
-        config, infer = load_vint(args.model)
-        goal = PILImage.open(os.path.join(deployment_paths()["root"], args.goal)).convert("RGB")
+        config, infer = load_vint(args.model, waypoint=args.waypoint)
+        goal = PILImage.open(resolve_goal_path(args.goal)).convert("RGB")
         runner = ShortHorizonRunner(infer, goal, config["context_size"], args.trial_id,
                                    args.generation_id,
                                    lambda pkt: waypoint_pub.publish(String(data=json.dumps(pkt))), status,

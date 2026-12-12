@@ -20,6 +20,11 @@ def packet(**overrides):
     return value
 
 
+def prime_camera(runner, stamp=10.0, arrival=50.0):
+    for offset in (-.4, -.3, -.2, -.1, 0):
+        runner.on_observation("image", stamp + offset, arrival + offset)
+
+
 def test_drops_waypoint_when_post_inference_age_exceeds_1s_or_stamp_stagnant():
     fg = FreshnessGuard(max_age_sec=1.0)
     assert fg.record_observation(10.0, 50.0)
@@ -107,7 +112,7 @@ def test_runner_post_inference_drop_latches_fault_and_does_not_publish():
         return [1, 0, 1, 0]
     runner = ShortHorizonRunner(infer, None, 0, "trial", 1,
                                 outputs.append, statuses.append, clock_fn=lambda: now[0])
-    runner.on_observation("image", 10.0, 50.0)
+    prime_camera(runner)
     assert runner.step() is None
     assert outputs == [] and statuses[-1]["state"] == "FAULT"
     now[0] = 51.3
@@ -122,7 +127,8 @@ def test_runner_scales_waypoint_and_preserves_observation_deadline():
                                 clock_fn=lambda: 50.2)
     runner.on_observation("a", 10, 50)
     assert runner.step() is None
-    runner.on_observation("b", 10.1, 50.1)
+    for stamp, arrival in ((10.025, 50.025), (10.05, 50.05), (10.075, 50.075), (10.1, 50.1)):
+        runner.on_observation("b", stamp, arrival)
     pkt = runner.step()
     assert pkt["dx"] == .055 and pkt["dy"] == .11
     assert pkt["expiry_mono"] == 51.1 and pkt["obs_stamp"] == 10.1
@@ -139,7 +145,7 @@ def test_runner_detects_camera_freeze_during_inference():
     runner = ShortHorizonRunner(infer, None, 0, "trial", 1,
                                 outputs.append, statuses.append, clock_fn=lambda: 50.2)
     holder.append(runner)
-    runner.on_observation("image", 10, 50)
+    prime_camera(runner)
     assert runner.step() is None
     assert not outputs and statuses[-1]["state"] == "FAULT"
 
@@ -164,10 +170,127 @@ def test_runner_rechecks_camera_rate_after_inference():
         return [1, 0]
     runner = ShortHorizonRunner(infer, None, 0, "trial", 1,
                                 outputs.append, statuses.append, clock_fn=lambda: now[0])
-    runner.on_observation("image", 10, 50.1)
+    prime_camera(runner, arrival=50.1)
     now[0] = 50.2
     assert runner.step() is None
     assert not outputs and "rate" in statuses[-1]["reason"]
+
+
+def test_context_zero_single_observation_at_point_nine_cannot_publish_or_ready():
+    now = [0.0]
+    outputs, statuses, calls = [], [], []
+    def infer(context, goal):
+        calls.append(context)
+        return [1, 0]
+    runner = ShortHorizonRunner(infer, None, 0, "trial", 1, outputs.append,
+                                statuses.append, clock_fn=lambda: now[0])
+    now[0] = .9
+    runner.on_observation("one", 10.0)
+    assert runner.step() is None
+    assert not calls and not outputs and not runner.tracker.is_ready
+    assert all(s["state"] != "READY" for s in statuses)
+    # A live burst can establish evidence; count is independent of context_size.
+    for i in range(1, 5):
+        now[0] = .9 + i * .02
+        runner.on_observation("next", 10.0 + i * .02)
+        result = runner.step()
+        if i < 4:
+            assert result is None and not outputs and not runner.tracker.is_ready
+    assert result is not None and len(outputs) == 1 and runner.tracker.is_ready
+
+
+@pytest.mark.parametrize("header_interval", [.22, .1])
+def test_context_zero_low_rate_startup_never_reaches_ready(header_interval):
+    now = [0.0]
+    outputs, statuses = [], []
+    runner = ShortHorizonRunner(lambda c, g: [1, 0], None, 0, "trial", 1,
+                                outputs.append, statuses.append, clock_fn=lambda: now[0])
+    for i in range(5):
+        now[0] = i * .22
+        runner.on_observation("slow", 10.0 + i * header_interval)
+        assert runner.step() is None
+        assert not outputs and not runner.tracker.is_ready
+    now[0] = 1.01
+    assert runner.step() is None
+    assert "rate" in runner.fault
+    assert all(s["state"] != "READY" for s in statuses)
+
+
+def test_context_zero_slow_capture_stamps_cannot_use_fast_arrival_burst():
+    now = [0.0]
+    outputs, statuses = [], []
+    runner = ShortHorizonRunner(lambda c, g: [1, 0], None, 0, "trial", 1,
+                                outputs.append, statuses.append, clock_fn=lambda: now[0])
+    for i in range(5):
+        now[0] = i * .1
+        runner.on_observation("slow capture", 10.0 + i * .25)
+        assert runner.step() is None
+    assert not outputs and not runner.tracker.is_ready
+
+
+def test_context_zero_accepts_exact_five_hz_evidence():
+    now = [0.0]
+    outputs, statuses = [], []
+    runner = ShortHorizonRunner(lambda c, g: [1, 0], None, 0, "trial", 1,
+                                outputs.append, statuses.append, clock_fn=lambda: now[0])
+    for i in range(5):
+        now[0] = i * .2
+        runner.on_observation("image", 10.0 + i * .2)
+        result = runner.step()
+        if i < 4:
+            assert result is None and not runner.tracker.is_ready
+    assert result is not None and len(outputs) == 1 and runner.tracker.is_ready
+
+
+def test_rate_is_rechecked_after_inference_before_one_second():
+    now = [0.0]
+    outputs, statuses = [], []
+    def infer(context, goal):
+        # A newer valid callback arrives while inference is unlocked, but the
+        # last five capture stamps no longer prove the required rate.
+        now[0] = .9
+        runner.on_observation("slow capture", 11.0)
+        return [1, 0]
+    runner = ShortHorizonRunner(infer, None, 0, "trial", 1, outputs.append,
+                                statuses.append, clock_fn=lambda: now[0])
+    prime_camera(runner, stamp=10.0, arrival=.4)
+    now[0] = .4
+    assert runner.step() is None
+    assert "after inference" in runner.fault
+    assert not outputs and not runner.tracker.is_ready
+
+
+@pytest.mark.parametrize("value", [None, "", "   ", "missing", "file"])
+def test_deployment_paths_fail_closed_without_valid_environment(tmp_path, monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("VINT_DEPLOY_DIR", raising=False)
+    else:
+        if value == "file":
+            (tmp_path / "file").write_text("not a directory")
+        monkeypatch.setenv("VINT_DEPLOY_DIR", str(tmp_path / value) if value in ("missing", "file") else value)
+    with pytest.raises(RuntimeError, match="VINT_DEPLOY_DIR"):
+        deployment_paths()
+
+
+def test_goal_resolution_accepts_absolute_and_topomap_relative(tmp_path, monkeypatch):
+    from robot_side.vint_core import resolve_goal_path
+    monkeypatch.setenv("VINT_DEPLOY_DIR", str(tmp_path))
+    goal = tmp_path / "topomaps" / "images" / "goal.png"
+    assert resolve_goal_path("goal.png") == str(goal)
+    assert resolve_goal_path(str(goal)) == str(goal)
+    with pytest.raises(ValueError, match="inside topomaps/images"):
+        resolve_goal_path("../outside.png")
+
+
+def test_profile_cli_flags_and_optional_trial_identity():
+    from robot_side.vint_short_runner import parse_args
+    args = parse_args(["--model", "vint", "--goal", "short_01_goal.png", "--waypoint", "3",
+                       "--close-threshold", "1.5", "--confirm-frames", "4"])
+    assert (args.model, args.waypoint, args.close_threshold, args.confirm_frames) == ("vint", 3, 1.5, 4)
+    assert args.trial_id == "" and args.generation_id == 0
+    args = parse_args(["--goal", "goal.png", "--trial-id", "trial", "--generation-id", "7"])
+    assert (args.waypoint, args.close_threshold, args.confirm_frames) == (2, 2.5, 2)
+    assert (args.trial_id, args.generation_id) == ("trial", 7)
 
 
 def test_runner_counts_header_age_before_arrival_in_deadline():
@@ -187,11 +310,14 @@ def test_command_payload_rejects_malformed_observation_identity(updates):
 
 
 @pytest.mark.parametrize("expired", [False, True])
-def test_controller_runtime_json_finally_zero_and_expiry_fault(tmp_path, monkeypatch, expired):
+@pytest.mark.parametrize("missing_deployment", [False, True])
+def test_controller_runtime_json_finally_zero_and_expiry_fault(tmp_path, monkeypatch, expired, missing_deployment):
     from robot_side import pd_controller_safe as module
     (tmp_path / "config").mkdir()
     (tmp_path / "config/robot.yaml").write_text("max_v: 0.1\nmax_w: 0.2\nframe_rate: 2.0\n")
     monkeypatch.setenv("VINT_DEPLOY_DIR", str(tmp_path))
+    if missing_deployment:
+        monkeypatch.delenv("VINT_DEPLOY_DIR")
     monkeypatch.setattr(module.time, "monotonic", lambda: 101.1 if expired else 100.5)
     messages = []
     class String:
@@ -223,11 +349,13 @@ def test_controller_runtime_json_finally_zero_and_expiry_fault(tmp_path, monkeyp
     monkeypatch.setitem(sys.modules, "rospy", ros)
     monkeypatch.setitem(sys.modules, "std_msgs", types.ModuleType("std_msgs"))
     monkeypatch.setitem(sys.modules, "std_msgs.msg", msgs)
-    with pytest.raises(RuntimeError, match="end fake ROS loop"):
+    with pytest.raises(RuntimeError, match="VINT_DEPLOY_DIR" if missing_deployment else "end fake ROS loop"):
         module.run_ros_node()
     assert messages[-1][0] == "/jetauto_studio/cmd_vel_auto"
     assert messages[-1][1]["v"] == messages[-1][1]["w"] == 0.0
-    if expired:
+    if missing_deployment:
+        assert all(payload.get("v", 0) == payload.get("w", 0) == 0 for topic, payload in messages)
+    elif expired:
         assert any(topic == "/jetauto_studio/safety_cmd" and payload["command"] == "FAULT"
                    for topic, payload in messages)
     else:
