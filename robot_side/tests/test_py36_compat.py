@@ -36,6 +36,9 @@ NO_TORCH_MODULES = (
     "motion_safety_gate.py",
     "job_supervisor.py",
 )
+REQUIRED_MODULES = NO_TORCH_MODULES + (
+    "vint_core.py", "vint_short_runner.py", "pd_controller_safe.py",
+)
 
 
 def _iter_robot_side_py_files():
@@ -166,7 +169,7 @@ def _collect_py36_violations(py_path):
 
 
 def test_required_robot_side_modules_exist_and_are_py36_compatible():
-    for module_name in NO_TORCH_MODULES:
+    for module_name in REQUIRED_MODULES:
         target = ROBOT_SIDE_DIR / module_name
         assert target.is_file(), "Missing required module: {}".format(target)
 
@@ -268,6 +271,7 @@ def test_flat_remote_agent_dir_imports_without_robot_side_parent_package(tmp_pat
             sys.executable,
             "-c",
             "import safety_constants, motion_safety_gate, job_supervisor; "
+            "import vint_core, vint_short_runner, pd_controller_safe; "
             "g = motion_safety_gate.SafetyGateCore(); assert g.state == 'DISARMED'",
         ],
         cwd=str(flat_dir),
@@ -277,4 +281,16 @@ def test_flat_remote_agent_dir_imports_without_robot_side_parent_package(tmp_pat
     )
     out, err = proc.communicate(timeout=10)
     assert proc.returncode == 0, "Flat deploy import failed:\n{}\n{}".format(out, err)
+
+
+def test_new_navigation_modules_keep_heavy_imports_lazy():
+    for module_name in ("vint_core.py", "vint_short_runner.py", "pd_controller_safe.py"):
+        tree = ast.parse((ROBOT_SIDE_DIR / module_name).read_text(encoding="utf-8"))
+        for node in tree.body:
+            names = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            assert not any(name.split(".")[0] in ("torch", "rospy") for name in names)
 

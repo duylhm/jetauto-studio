@@ -1,0 +1,12 @@
+short_horizon_rgb_lidar:
+  topics: [/astra_cam/rgb/image_raw, /astra_cam/rgb/camera_info, /scan, /odom, /tf, /tf_static, /waypoint, /jetauto_studio/runner_status, /jetauto_studio/safety_state]
+  estimated_mb_per_min: 1500
+  warning: "Estimated uncompressed RGB bandwidth; measure actual rate and reserve at least 1536 MiB before recording."
+dataset_rgb_odom:
+  topics: [/astra_cam/rgb/image_raw, /astra_cam/rgb/camera_info, /odom, /tf, /tf_static]
+  estimated_mb_per_min: 1400
+  warning: "Uncompressed images can exhaust storage quickly; estimate is advisory and depends on resolution and frequency."
+multisensor_rgb_depth_lidar_tf:
+  topics: [/astra_cam/rgb/image_raw, /astra_cam/depth/image_raw, /astra_cam/rgb/camera_info, /astra_cam/depth/camera_info, /scan, /imu, /odom, /tf, /tf_static]
+  estimated_mb_per_min: 2600
+  warning: "High RGB and depth bandwidth on Nano SD storage; measure sustained write throughput before trials."

@@ -1,0 +1,56 @@
+schema_version: "1.0"
+id: vint_short_horizon
+name: ViNT Short Horizon
+description: "Fresh RGB inference with generation-bound safe PD commands."
+category: navigation
+adapter_type: vint_short_horizon
+execution_target: robot
+resource_claims: [gpu_model_slot, camera_rgb, lidar_scan, motion_lease, bag_io]
+recording_policy: required
+bag_preset: short_horizon_rgb_lidar
+preflight:
+  required_topics:
+    - {topic: /astra_cam/rgb/image_raw, msg_type: sensor_msgs/Image, min_hz: 5.0, max_age_sec: 1.0}
+    - {topic: /scan, msg_type: sensor_msgs/LaserScan, min_hz: 5.0, max_age_sec: 1.0}
+  min_disk_free_mib: 1536
+  min_mem_available_mib: 900
+artifacts:
+  trust_boundary: local_lab_trusted
+  weights_dir: /home/jetauto/visualnav-transformer/deployment/model_weights
+  accept_extensions: [.pth, .pt]
+  register_in_models_yaml: /home/jetauto/visualnav-transformer/deployment/config/models.yaml
+  outputs: [metrics_json, image_preview, log_stream]
+sensor_contract:
+  streams:
+    - {topic: /astra_cam/rgb/image_raw, msg_type: sensor_msgs/Image, frame_id: camera_rgb_optical_frame, encoding: rgb8}
+  max_timestamp_skew_sec: 0.1
+  sync_policy: latest_fresh_drop_stale
+  on_sensor_loss: fault_lock
+processes:
+  - id: vint_model
+    role: model
+    interpreter: /usr/bin/python3
+    cwd: /home/jetauto/jetauto_studio_agent
+    env: {VINT_DEPLOY_DIR: /home/jetauto/visualnav-transformer/deployment}
+    argv: [vint_short_runner.py, --model, "{model}", --goal, "{goal}", --trial-id, "{trial_id}", --generation-id, "{generation_id}"]
+    readiness: {type: ros_status_ack, topic: /jetauto_studio/runner_status, timeout_sec: 120}
+    stop_policy: SIGINT_THEN_TERM
+    stop_order: 1
+  - id: safe_controller
+    role: controller
+    depends_on: [vint_model]
+    interpreter: /usr/bin/python3
+    cwd: /home/jetauto/jetauto_studio_agent
+    argv: [pd_controller_safe.py]
+    readiness: {type: ros_node_alive, node: /JETAUTO_PD_CONTROLLER, timeout_sec: 10}
+    stop_policy: SIGINT_THEN_TERM
+    stop_order: 0
+parameters:
+  - {key: model, label: Model, widget: text, default: vint, required: true}
+  - key: goal
+    label: Goal image
+    widget: robot_file
+    default: topomaps/images/goal.png
+    root: /home/jetauto/visualnav-transformer/deployment
+    allowed_extensions: [.png]
+    required: true
