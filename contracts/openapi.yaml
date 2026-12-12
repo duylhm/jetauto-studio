@@ -1,0 +1,1521 @@
+openapi: 3.1.0
+info:
+  title: JetAuto Lab Studio Local Control & Evaluation API
+  version: 1.0.0
+  description: >
+    Frozen REST API contract (contract_revision=1) for JetAuto Lab Studio v1.
+    Bound strictly to loopback 127.0.0.1:8000 (single-instance OS lockfile, --workers 1).
+    All non-health endpoints enforce Host/Origin allowlist (http://localhost:5173,
+    http://127.0.0.1:5173) and per-session Bearer token authentication.
+    WebSocket frames on /ws are specified separately in contracts/ws-events.md.
+servers:
+  - url: http://127.0.0.1:8000
+    description: Local single-instance FastAPI server
+security:
+  - BearerAuth: []
+
+paths:
+  /api/system/health:
+    get:
+      operationId: getSystemHealth
+      tags: [system]
+      summary: Loopback backend health probe
+      security: []
+      responses:
+        "200":
+          description: Backend process and SQLite WAL store health
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SystemHealthResponse"
+
+  /api/system/pick-folder:
+    post:
+      operationId: pickLocalFolder
+      tags: [system]
+      summary: Open off-event-loop native Windows Folder Picker dialog
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PickFolderRequest"
+      responses:
+        "200":
+          description: Selected local directory path (or cancelled state)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PickFolderResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+
+  /api/robot/connect:
+    post:
+      operationId: connectRobot
+      tags: [robot]
+      summary: Connect to JetAuto Pro via AsyncSSH and open local tunnel to rosbridge (:9090)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RobotConnectRequest"
+      responses:
+        "200":
+          description: Connected robot status (always initialized to DISARMED)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RobotStatusResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+        "502":
+          $ref: "#/components/responses/UpstreamRobotError"
+
+  /api/robot/disconnect:
+    post:
+      operationId: disconnectRobot
+      tags: [robot]
+      summary: Disarm motion, close rosbridge tunnel, and disconnect SSH transport
+      responses:
+        "200":
+          description: Disconnected robot status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RobotStatusResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+
+  /api/robot/status:
+    get:
+      operationId: getRobotStatus
+      tags: [robot]
+      summary: Retrieve live robot connectivity, safety state, camera health, and resource metrics
+      responses:
+        "200":
+          description: Current robot status snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RobotStatusResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/robot/restart-ros:
+    post:
+      operationId: restartRosService
+      tags: [robot]
+      summary: Restart robot ROS bringup service (forbidden while ARMED_*)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RestartRosRequest"
+      responses:
+        "200":
+          description: ROS service restarted while robot disarmed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestartRosResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+        "409":
+          description: Rejected because safety_state is ARMED_MANUAL or ARMED_AUTONOMOUS
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/robot/capture-goal:
+    post:
+      operationId: captureGoalImage
+      tags: [robot]
+      summary: Capture live RGB goal frame on robot into topomaps/images directory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CaptureGoalRequest"
+      responses:
+        "200":
+          description: Goal image saved on robot with preview metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CaptureGoalResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/robot/params:
+    get:
+      operationId: getRobotParams
+      tags: [robot]
+      summary: Read verified velocity/frame_rate parameters from robot.yaml
+      responses:
+        "200":
+          description: Current robot motion envelope parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RobotParamsResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+    put:
+      operationId: updateRobotParams
+      tags: [robot]
+      summary: Atomically update robot.yaml within verified envelope (allowed ONLY when DISARMED)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RobotParamsUpdateRequest"
+      responses:
+        "200":
+          description: Updated robot parameters with incremented config_revision
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RobotParamsResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+        "409":
+          description: Rejected because safety_state is not DISARMED
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Parameter outside verified JetAuto Pro envelope (max_v <= 0.22, max_w <= 0.55)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/safety/estop:
+    post:
+      operationId: triggerEstop
+      tags: [safety]
+      summary: Immediately latch ESTOP_LATCHED, zero wheel velocity, and SIGINT-stop active recorder
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EstopRequest"
+      responses:
+        "200":
+          description: E-STOP latched
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SafetyStateResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+
+  /api/safety/clear:
+    post:
+      operationId: clearSafetyLatch
+      tags: [safety]
+      summary: Clear ESTOP_LATCHED or FAULT_LOCKED into stationary DISARMED state
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClearLatchRequest"
+      responses:
+        "200":
+          description: Latch cleared to DISARMED
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SafetyStateResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+        "409":
+          description: Rejected because drive keys are not idle or underlying fault persists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/safety/arm-manual:
+    post:
+      operationId: armManualTeleop
+      tags: [safety]
+      summary: Audit competing cmd_vel publishers and arm 250 ms monotonic manual teleop lease
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ArmManualRequest"
+      responses:
+        "200":
+          description: Armed manual teleop for active control lease holder
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArmManualResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+        "409":
+          description: Rejected due to competing cmd_vel publisher, missing control lease, or active latch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/safety/disarm:
+    post:
+      operationId: disarmSafety
+      tags: [safety]
+      summary: Immediately disarm manual or autonomous motion to stationary DISARMED state
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DisarmRequest"
+      responses:
+        "200":
+          description: Disarmed cleanly
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SafetyStateResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+
+  /api/profiles:
+    get:
+      operationId: listProfiles
+      tags: [profiles]
+      summary: List all schema-validated Profile DSL v1 definitions
+      responses:
+        "200":
+          description: Validated profile summaries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfileListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/profiles/{profile_id}:
+    get:
+      operationId: getProfile
+      tags: [profiles]
+      summary: Retrieve full declarative Profile DSL v1 definition including parameters and widgets
+      parameters:
+        - name: profile_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Full profile definition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfileDefinition"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/profiles/options/{source}:
+    get:
+      operationId: getProfileDynamicOptions
+      tags: [profiles]
+      summary: Resolve dynamic options for select_dynamic widgets (e.g. robot:vint_models_yaml)
+      parameters:
+        - name: source
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Resolved dynamic select options
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DynamicOptionsResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/profiles/{profile_id}/upload-weight:
+    post:
+      operationId: uploadProfileWeight
+      tags: [profiles]
+      summary: Disk-checked atomic SFTP .part weight upload with models.yaml.bak registration
+      parameters:
+        - name: profile_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, model_key]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                model_key:
+                  type: string
+                  pattern: "^[a-zA-Z0-9_-]{1,64}$"
+                model_type:
+                  type: string
+                  default: vint
+      responses:
+        "200":
+          description: Weight uploaded, verified, and registered
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WeightUploadResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+        "409":
+          description: Insufficient robot disk margin (< 1536 MiB post-upload) or invalid extension
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/profiles/{profile_id}/launch:
+    post:
+      operationId: launchProfileTrial
+      tags: [profiles]
+      summary: Validate resource claims, MemAvailable >= 900 MiB, path containment, and launch trial
+      parameters:
+        - name: profile_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProfileLaunchRequest"
+      responses:
+        "200":
+          description: Trial launched and armed after real post-first-inference readiness
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrialLaunchResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+        "409":
+          description: Resource claim busy, MemAvailable < 900 MiB, disk < 1536 MiB, or preflight failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Parameter validation or path-containment violation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/profiles/runs/{trial_id}/stop:
+    post:
+      operationId: stopProfileTrial
+      tags: [profiles]
+      summary: Soft-stop active trial, zero wheel commands, and finalize optional/required bag
+      parameters:
+        - name: trial_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrialStopRequest"
+      responses:
+        "200":
+          description: Trial stopped and robot disarmed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrialStopResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/bags:
+    get:
+      operationId: listBagSessions
+      tags: [bags]
+      summary: List durable SQLite bag recording/transfer sessions and topic presets
+      responses:
+        "200":
+          description: Bag sessions and topic presets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BagSessionListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/bags/start:
+    post:
+      operationId: startBagRecording
+      tags: [bags]
+      summary: Atomically reserve collision-free .bag filename and start SIGINT_ONLY rosbag record
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BagStartRequest"
+      responses:
+        "200":
+          description: Recording started in isolated PGID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BagSessionRecord"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+        "409":
+          description: Robot free disk < 1536 MiB or active conflicting recorder
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/bags/{session_id}/stop:
+    post:
+      operationId: stopAndSyncBagSession
+      tags: [bags]
+      summary: Send SIGINT, await .bag.active finalization, pull via SFTP .part, verify SHA-256 + rosbags index
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Updated BagSessionRecord (VERIFIED / CLEANUP_DONE / RECOVERY_NEEDED)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BagSessionRecord"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/eval/compare:
+    post:
+      operationId: startEvalCompare
+      tags: [eval]
+      summary: Launch isolated compare_vint_demo.py job and emit run_manifest.json
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EvalCompareRequest"
+      responses:
+        "200":
+          description: Evaluation compare job created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvalJobRecord"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+
+  /api/eval/extract:
+    post:
+      operationId: startEvalExtract
+      tags: [eval]
+      summary: Launch isolated extract_jetauto_bag.py job with per-job --qa-dir
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EvalExtractRequest"
+      responses:
+        "200":
+          description: Dataset extraction job created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvalJobRecord"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenOriginError"
+
+  /api/eval/jobs/{job_id}:
+    get:
+      operationId: getEvalJob
+      tags: [eval]
+      summary: Retrieve evaluation job state, schema_version 1.0 metrics, run_manifest, and artifacts
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Detailed evaluation job result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvalJobDetail"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/eval/jobs/{job_id}/artifacts/{filename}:
+    get:
+      operationId: getEvalArtifact
+      tags: [eval]
+      summary: Stream generated PNG/GIF/JSON evaluation artifact from isolated job directory
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: filename
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Artifact payload
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/gif:
+              schema:
+                type: string
+                format: binary
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: Per-session random 32-byte hex token minted by scripts/start.ps1
+
+  responses:
+    UnauthorizedError:
+      description: Missing or invalid per-session Bearer token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ForbiddenOriginError:
+      description: Untrusted Origin or Host header
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFoundError:
+      description: Requested resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ConflictError:
+      description: Safety state or resource contention conflict
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    UpstreamRobotError:
+      description: SSH, SFTP, or rosbridge communication failure with JetAuto Pro
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    SafetyState:
+      type: string
+      enum:
+        - DISARMED
+        - ARMED_MANUAL
+        - ARMED_AUTONOMOUS
+        - ESTOP_LATCHED
+        - FAULT_LOCKED
+
+    BagSessionState:
+      type: string
+      enum:
+        - RESERVED
+        - RECORDING
+        - FINALIZING
+        - FINALIZED
+        - TRANSFERRING
+        - VERIFIED
+        - CLEANUP_DONE
+        - RECOVERY_NEEDED
+        - FAILED
+
+    ErrorResponse:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          type: string
+        code:
+          type: string
+        offending_publishers:
+          type: array
+          items:
+            type: string
+
+    SystemHealthResponse:
+      type: object
+      required: [status, version, host, pid, db_wal_active, safety_state, config_revision]
+      properties:
+        status:
+          type: string
+          const: ok
+        version:
+          type: string
+        host:
+          type: string
+        pid:
+          type: integer
+        db_wal_active:
+          type: boolean
+        safety_state:
+          $ref: "#/components/schemas/SafetyState"
+        config_revision:
+          type: integer
+
+    PickFolderRequest:
+      type: object
+      properties:
+        initial_dir:
+          type: ["string", "null"]
+
+    PickFolderResponse:
+      type: object
+      required: [selected_path, cancelled]
+      properties:
+        selected_path:
+          type: ["string", "null"]
+        cancelled:
+          type: boolean
+        free_mib:
+          type: ["integer", "null"]
+
+    RobotConnectRequest:
+      type: object
+      required: [host, username]
+      properties:
+        host:
+          type: string
+        port:
+          type: integer
+          default: 22
+        username:
+          type: string
+          default: jetauto
+        auth_mode:
+          type: string
+          enum: [key, password]
+          default: key
+        key_path:
+          type: ["string", "null"]
+        password:
+          type: ["string", "null"]
+        rosbridge_remote_port:
+          type: integer
+          default: 9090
+        video_port:
+          type: integer
+          default: 8080
+        profile_name:
+          type: ["string", "null"]
+
+    RobotResourceMetrics:
+      type: object
+      required: [mem_available_mib, swap_free_mib, disk_free_mib]
+      properties:
+        mem_available_mib:
+          type: integer
+          description: Physical MemAvailable in MiB from /proc/meminfo (never includes ZRAM/Swap)
+        swap_free_mib:
+          type: integer
+        disk_free_mib:
+          type: integer
+        wifi_ssid:
+          type: ["string", "null"]
+
+    TopicHealthStatus:
+      type: object
+      required: [topic, hz, age_sec, status]
+      properties:
+        topic:
+          type: string
+        hz:
+          type: number
+        age_sec:
+          type: number
+        status:
+          type: string
+          enum: [healthy, warn, fault]
+
+    RobotStatusResponse:
+      type: object
+      required:
+        - connected
+        - ssh_connected
+        - rosbridge_connected
+        - safety_state
+        - config_revision
+      properties:
+        connected:
+          type: boolean
+        ssh_connected:
+          type: boolean
+        rosbridge_connected:
+          type: boolean
+        host:
+          type: ["string", "null"]
+        tunneled_rosbridge_port:
+          type: ["integer", "null"]
+        video_stream_url:
+          type: ["string", "null"]
+        safety_state:
+          $ref: "#/components/schemas/SafetyState"
+        control_lease_owner:
+          type: ["string", "null"]
+        active_trial_id:
+          type: ["string", "null"]
+        config_revision:
+          type: integer
+        resources:
+          anyOf:
+            - $ref: "#/components/schemas/RobotResourceMetrics"
+            - type: "null"
+        camera_health:
+          anyOf:
+            - $ref: "#/components/schemas/TopicHealthStatus"
+            - type: "null"
+
+    RestartRosRequest:
+      type: object
+      properties:
+        service_name:
+          type: string
+          default: start_app_node.service
+
+    RestartRosResponse:
+      type: object
+      required: [restarted, service_name, safety_state, message]
+      properties:
+        restarted:
+          type: boolean
+        service_name:
+          type: string
+        safety_state:
+          $ref: "#/components/schemas/SafetyState"
+        message:
+          type: string
+
+    CaptureGoalRequest:
+      type: object
+      required: [filename]
+      properties:
+        filename:
+          type: string
+          description: Target .png/.jpg filename inside topomaps/images root
+        topic:
+          type: string
+          default: /astra_cam/rgb/image_raw
+        overwrite:
+          type: boolean
+          default: false
+
+    CaptureGoalResponse:
+      type: object
+      required: [filename, saved_robot_path, captured_at]
+      properties:
+        filename:
+          type: string
+        saved_robot_path:
+          type: string
+        preview_data_url:
+          type: ["string", "null"]
+        width:
+          type: ["integer", "null"]
+        height:
+          type: ["integer", "null"]
+        captured_at:
+          type: string
+          format: date-time
+
+    RobotParamsResponse:
+      type: object
+      required: [max_v, max_w, frame_rate, config_revision, editable, robot_yaml_path]
+      properties:
+        max_v:
+          type: number
+        max_w:
+          type: number
+        frame_rate:
+          type: number
+        config_revision:
+          type: integer
+        editable:
+          type: boolean
+        robot_yaml_path:
+          type: string
+
+    RobotParamsUpdateRequest:
+      type: object
+      required: [max_v, max_w, frame_rate]
+      properties:
+        max_v:
+          type: number
+          minimum: 0.05
+          maximum: 0.22
+        max_w:
+          type: number
+          minimum: 0.10
+          maximum: 0.55
+        frame_rate:
+          type: number
+          minimum: 1.0
+          maximum: 10.0
+
+    EstopRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          default: operator_button
+        client_id:
+          type: ["string", "null"]
+
+    ClearLatchRequest:
+      type: object
+      required: [client_id, keys_idle, confirm_clear]
+      properties:
+        client_id:
+          type: string
+        keys_idle:
+          type: boolean
+        confirm_clear:
+          type: boolean
+
+    ArmManualRequest:
+      type: object
+      required: [client_id]
+      properties:
+        client_id:
+          type: string
+
+    ArmManualResponse:
+      type: object
+      required: [safety_state, control_lease_id, session_epoch, teleop_lease_ms, max_v, max_w]
+      properties:
+        safety_state:
+          $ref: "#/components/schemas/SafetyState"
+        control_lease_id:
+          type: string
+        session_epoch:
+          type: integer
+        teleop_lease_ms:
+          type: integer
+          const: 250
+        max_v:
+          type: number
+        max_w:
+          type: number
+
+    DisarmRequest:
+      type: object
+      properties:
+        client_id:
+          type: ["string", "null"]
+        reason:
+          type: string
+          default: operator_disarm
+
+    SafetyStateResponse:
+      type: object
+      required: [safety_state, session_epoch, config_revision]
+      properties:
+        safety_state:
+          $ref: "#/components/schemas/SafetyState"
+        lease_owner:
+          type: ["string", "null"]
+        control_lease_id:
+          type: ["string", "null"]
+        session_epoch:
+          type: integer
+        active_trial_id:
+          type: ["string", "null"]
+        reason:
+          type: ["string", "null"]
+        ssh_fallback_used:
+          type: boolean
+          default: false
+        config_revision:
+          type: integer
+
+    ProfileSummary:
+      type: object
+      required: [id, schema_version, adapter_type, execution_target, recording_policy]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        category:
+          type: string
+        schema_version:
+          type: string
+        adapter_type:
+          type: string
+        execution_target:
+          type: string
+          enum: [robot, local_pc]
+        recording_policy:
+          type: string
+          enum: [required, optional, none]
+        resource_claims:
+          type: array
+          items:
+            type: string
+        bag_preset:
+          type: ["string", "null"]
+
+    ProfileListResponse:
+      type: object
+      required: [profiles]
+      properties:
+        profiles:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProfileSummary"
+
+    ProfileParameterSpec:
+      type: object
+      required: [key, label, widget, default]
+      properties:
+        key:
+          type: string
+        label:
+          type: string
+        description:
+          type: ["string", "null"]
+        widget:
+          type: string
+          enum:
+            - text
+            - integer
+            - number
+            - boolean
+            - select
+            - select_dynamic
+            - robot_file
+            - robot_dir
+            - local_file
+        default:
+          type: [string, integer, number, boolean]
+        required:
+          type: boolean
+        min:
+          type: ["number", "null"]
+        max:
+          type: ["number", "null"]
+        step:
+          type: ["number", "null"]
+        source:
+          type: ["string", "null"]
+        root:
+          type: ["string", "null"]
+        allowed_extensions:
+          type: array
+          items:
+            type: string
+        options:
+          type: array
+          items:
+            type: object
+            required: [label, value]
+            properties:
+              label:
+                type: string
+              value:
+                type: [string, integer, number]
+        action_button:
+          type: ["object", "null"]
+          properties:
+            label:
+              type: string
+            endpoint:
+              type: string
+
+    ProfileDefinition:
+      type: object
+      required:
+        - schema_version
+        - id
+        - adapter_type
+        - execution_target
+        - resource_claims
+        - recording_policy
+        - preflight
+        - processes
+        - parameters
+      properties:
+        schema_version:
+          type: string
+          const: "1.0"
+        id:
+          type: string
+        name:
+          type: string
+        description:
+          type: ["string", "null"]
+        category:
+          type: string
+        adapter_type:
+          type: string
+        execution_target:
+          type: string
+          enum: [robot, local_pc]
+        resource_claims:
+          type: array
+          items:
+            type: string
+        recording_policy:
+          type: string
+          enum: [required, optional, none]
+        preflight:
+          type: object
+        artifacts:
+          type: ["object", "null"]
+        ui_extension_id:
+          type: ["string", "null"]
+        bag_preset:
+          type: ["string", "null"]
+        processes:
+          type: array
+          items:
+            type: object
+        parameters:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProfileParameterSpec"
+
+    DynamicOptionsResponse:
+      type: object
+      required: [source, options]
+      properties:
+        source:
+          type: string
+        options:
+          type: array
+          items:
+            type: object
+            required: [label, value]
+            properties:
+              label:
+                type: string
+              value:
+                type: string
+
+    WeightUploadResponse:
+      type: object
+      required: [model_key, remote_path, sha256, size_bytes, registered_in_models_yaml, robot_free_mib_after]
+      properties:
+        model_key:
+          type: string
+        remote_path:
+          type: string
+        sha256:
+          type: string
+        size_bytes:
+          type: integer
+        registered_in_models_yaml:
+          type: boolean
+        robot_free_mib_after:
+          type: integer
+
+    ProfileLaunchRequest:
+      type: object
+      required: [client_id, parameters]
+      properties:
+        client_id:
+          type: string
+        parameters:
+          type: object
+          additionalProperties:
+            type: [string, integer, number, boolean]
+        record_bag:
+          type: boolean
+          default: true
+        bag_experiment_group:
+          type: string
+          default: default_exp
+        bag_prefix:
+          type: string
+          default: run
+        bag_tag:
+          type: string
+          default: vint
+        pc_dest_dir:
+          type: ["string", "null"]
+        auto_delete_robot_copy:
+          type: boolean
+          default: false
+
+    TrialLaunchResponse:
+      type: object
+      required: [trial_id, profile_id, generation_id, safety_state, started_at]
+      properties:
+        trial_id:
+          type: string
+        profile_id:
+          type: string
+        generation_id:
+          type: integer
+        safety_state:
+          $ref: "#/components/schemas/SafetyState"
+        bag_session_id:
+          type: ["string", "null"]
+        started_at:
+          type: string
+          format: date-time
+
+    TrialStopRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          default: operator_stop
+
+    TrialStopResponse:
+      type: object
+      required: [trial_id, stopped, safety_state]
+      properties:
+        trial_id:
+          type: string
+        stopped:
+          type: boolean
+        safety_state:
+          $ref: "#/components/schemas/SafetyState"
+        bag_session_id:
+          type: ["string", "null"]
+
+    BagPresetSummary:
+      type: object
+      required: [id, label, topics, estimated_mb_per_min]
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        topics:
+          type: array
+          items:
+            type: string
+        estimated_mb_per_min:
+          type: number
+        bandwidth_warning:
+          type: ["string", "null"]
+
+    BagStartRequest:
+      type: object
+      required: [experiment_group, prefix, tag, preset_id, pc_dest_dir]
+      properties:
+        experiment_group:
+          type: string
+        prefix:
+          type: string
+        tag:
+          type: string
+        preset_id:
+          type: string
+        pc_dest_dir:
+          type: string
+        auto_delete_robot_copy:
+          type: boolean
+          default: false
+
+    BagSessionRecord:
+      type: object
+      required:
+        - session_id
+        - experiment_group
+        - filename
+        - preset_id
+        - state
+        - robot_path
+        - pc_dest_dir
+        - auto_delete_robot_copy
+      properties:
+        session_id:
+          type: string
+        experiment_group:
+          type: string
+        filename:
+          type: string
+        preset_id:
+          type: string
+        state:
+          $ref: "#/components/schemas/BagSessionState"
+        robot_path:
+          type: string
+        pc_dest_dir:
+          type: string
+        pc_final_path:
+          type: ["string", "null"]
+        remote_sha256:
+          type: ["string", "null"]
+        local_sha256:
+          type: ["string", "null"]
+        size_bytes:
+          type: ["integer", "null"]
+        message_count:
+          type: ["integer", "null"]
+        auto_delete_robot_copy:
+          type: boolean
+        remote_deleted:
+          type: boolean
+          default: false
+        error_message:
+          type: ["string", "null"]
+        created_at:
+          type: string
+        updated_at:
+          type: string
+
+    BagSessionListResponse:
+      type: object
+      required: [sessions, presets]
+      properties:
+        sessions:
+          type: array
+          items:
+            $ref: "#/components/schemas/BagSessionRecord"
+        presets:
+          type: array
+          items:
+            $ref: "#/components/schemas/BagPresetSummary"
+
+    EvalCompareRequest:
+      type: object
+      required: [ref_bag_path, vint_bag_path]
+      properties:
+        ref_bag_path:
+          type: string
+        vint_bag_path:
+          type: string
+        goal_thresh:
+          type: number
+          default: 0.50
+        speed:
+          type: number
+          default: 0.85
+        generate_gif:
+          type: boolean
+          default: true
+
+    EvalExtractRequest:
+      type: object
+      required: [input_dir]
+      properties:
+        input_dir:
+          type: string
+        rate_hz:
+          type: number
+          default: 4.0
+        max_pause_sec:
+          type: number
+          default: 4.0
+        force:
+          type: boolean
+          default: false
+
+    EvalJobRecord:
+      type: object
+      required: [job_id, job_type, state, job_dir, created_at]
+      properties:
+        job_id:
+          type: string
+        job_type:
+          type: string
+          enum: [compare, extract]
+        state:
+          type: string
+          enum: [QUEUED, RUNNING, SUCCEEDED, FAILED]
+        job_dir:
+          type: string
+        return_code:
+          type: ["integer", "null"]
+        error_message:
+          type: ["string", "null"]
+        created_at:
+          type: string
+        completed_at:
+          type: ["string", "null"]
+
+    EvalCompareMetrics:
+      type: object
+      required: [schema_version, spl_ref, spl_euclid, min_clearance_m]
+      properties:
+        schema_version:
+          type: string
+          const: "1.0"
+        reached_goal:
+          type: boolean
+        final_goal_dist_m:
+          type: number
+        path_length_ref_m:
+          type: number
+        path_length_vint_m:
+          type: number
+        spl_ref:
+          type: number
+          description: "UI label MUST read: Proxy SPL (Odom-aligned Ref)"
+        spl_euclid:
+          type: number
+          description: "UI label MUST read: Proxy SPL (Odom-aligned Euclid)"
+        min_clearance_m:
+          type: number
+          description: "UI label MUST read: Min Raw LiDAR Range (sensor-origin, unadjusted for footprint)"
+
+    RunManifest:
+      type: object
+      required: [schema_version, job_id, script_path, script_sha256, argv, input_hashes, created_at]
+      properties:
+        schema_version:
+          type: string
+          const: "1.0"
+        job_id:
+          type: string
+        script_path:
+          type: string
+        script_sha256:
+          type: string
+        argv:
+          type: array
+          items:
+            type: string
+        input_hashes:
+          type: object
+          additionalProperties:
+            type: string
+        termination_reason:
+          type: ["string", "null"]
+        created_at:
+          type: string
+
+    EvalArtifactInfo:
+      type: object
+      required: [filename, media_type, size_bytes, url]
+      properties:
+        filename:
+          type: string
+        media_type:
+          type: string
+        size_bytes:
+          type: integer
+        url:
+          type: string
+
+    EvalJobDetail:
+      type: object
+      required: [job, artifacts]
+      properties:
+        job:
+          $ref: "#/components/schemas/EvalJobRecord"
+        metrics:
+          anyOf:
+            - $ref: "#/components/schemas/EvalCompareMetrics"
+            - type: "null"
+        run_manifest:
+          anyOf:
+            - $ref: "#/components/schemas/RunManifest"
+            - type: "null"
+        artifacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/EvalArtifactInfo"

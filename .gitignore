@@ -1,0 +1,27 @@
+# Python & Virtual Environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+
+# Node / Frontend
+node_modules/
+dist/
+frontend/dist/
+frontend/.vite/
+
+# Durable Runtime Data & Single-Instance Locks
+backend/data/*.db*
+backend/data/*.lock
+
+# Agent Orchestration & Ephemeral Worktrees
+.superpowers/
+.worktrees/
+
+# Local Secrets & OS Metadata
+.env
+.env.local
+Thumbs.db
+.DS_Store

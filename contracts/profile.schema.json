@@ -1,0 +1,497 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://jetauto-studio.local/contracts/profile.schema.json",
+  "title": "JetAuto Lab Studio Profile DSL v1",
+  "description": "Declarative execution profile contract (schema_version 1.0) for visual navigation models, multi-sensor policies, and data collection workflows.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "adapter_type",
+    "execution_target",
+    "resource_claims",
+    "recording_policy",
+    "preflight",
+    "processes",
+    "parameters"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "description": {
+      "type": "string"
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "navigation",
+        "data_collection",
+        "utility",
+        "custom"
+      ]
+    },
+    "adapter_type": {
+      "type": "string",
+      "minLength": 1
+    },
+    "execution_target": {
+      "type": "string",
+      "enum": [
+        "robot",
+        "local_pc"
+      ]
+    },
+    "resource_claims": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "gpu_model_slot",
+          "camera_rgb",
+          "camera_depth",
+          "lidar_scan",
+          "imu",
+          "motion_lease",
+          "bag_io"
+        ]
+      }
+    },
+    "recording_policy": {
+      "type": "string",
+      "enum": [
+        "required",
+        "optional",
+        "none"
+      ]
+    },
+    "preflight": {
+      "$ref": "#/$defs/preflight"
+    },
+    "artifacts": {
+      "$ref": "#/$defs/artifacts"
+    },
+    "sensor_contract": {
+      "$ref": "#/$defs/sensor_contract"
+    },
+    "ui_extension_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+    },
+    "bag_preset": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+    },
+    "processes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/process"
+      }
+    },
+    "parameters": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/parameter"
+      }
+    }
+  },
+  "$defs": {
+    "required_topic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "topic",
+        "msg_type",
+        "min_hz",
+        "max_age_sec"
+      ],
+      "properties": {
+        "topic": {
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_/]+$"
+        },
+        "msg_type": {
+          "type": "string",
+          "minLength": 3
+        },
+        "min_hz": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_age_sec": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "preflight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required_topics"
+      ],
+      "properties": {
+        "required_topics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/required_topic"
+          }
+        },
+        "min_disk_free_mib": {
+          "type": "integer",
+          "minimum": 1536
+        },
+        "min_mem_available_mib": {
+          "type": "integer",
+          "minimum": 256
+        }
+      }
+    },
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trust_boundary": {
+          "type": "string",
+          "enum": [
+            "local_lab_trusted"
+          ]
+        },
+        "weights_dir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "accept_extensions": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^\\.[a-z0-9]+$"
+          }
+        },
+        "register_in_models_yaml": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outputs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "metrics_json",
+              "image_preview",
+              "gif_preview",
+              "log_stream"
+            ]
+          }
+        }
+      }
+    },
+    "sensor_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "streams",
+        "max_timestamp_skew_sec",
+        "on_sensor_loss"
+      ],
+      "properties": {
+        "streams": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "topic",
+              "msg_type",
+              "frame_id"
+            ],
+            "properties": {
+              "topic": {
+                "type": "string",
+                "pattern": "^/[A-Za-z0-9_/]+$"
+              },
+              "msg_type": {
+                "type": "string",
+                "minLength": 3
+              },
+              "frame_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "encoding": {
+                "type": "string"
+              },
+              "unit": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "max_timestamp_skew_sec": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "sync_policy": {
+          "type": "string",
+          "enum": [
+            "approximate_time",
+            "latest_fresh_drop_stale"
+          ]
+        },
+        "on_sensor_loss": {
+          "type": "string",
+          "enum": [
+            "fault_lock",
+            "soft_stop"
+          ]
+        }
+      }
+    },
+    "readiness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "timeout_sec"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "ros_status_ack",
+            "ros_node_alive",
+            "topic_hz",
+            "immediate"
+          ]
+        },
+        "topic": {
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_/]+$"
+        },
+        "node": {
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_/]+$"
+        },
+        "min_hz": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "timeout_sec": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 600
+        }
+      }
+    },
+    "process": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "role",
+        "interpreter",
+        "cwd",
+        "argv",
+        "readiness",
+        "stop_policy"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "model",
+            "controller",
+            "recorder",
+            "sensor",
+            "helper"
+          ]
+        },
+        "depends_on": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+          }
+        },
+        "interpreter": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "argv": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "readiness": {
+          "$ref": "#/$defs/readiness"
+        },
+        "stop_policy": {
+          "type": "string",
+          "enum": [
+            "SIGINT_ONLY",
+            "SIGINT_THEN_TERM"
+          ]
+        },
+        "stop_order": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "select_option": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "label",
+        "value"
+      ],
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "type": [
+            "string",
+            "integer",
+            "number"
+          ]
+        }
+      }
+    },
+    "action_button": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "label",
+        "endpoint"
+      ],
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "endpoint": {
+          "type": "string",
+          "pattern": "^/api/[a-z0-9/_-]+$"
+        }
+      }
+    },
+    "parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "label",
+        "widget",
+        "default"
+      ],
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,63}$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "widget": {
+          "type": "string",
+          "enum": [
+            "text",
+            "integer",
+            "number",
+            "boolean",
+            "select",
+            "select_dynamic",
+            "robot_file",
+            "robot_dir",
+            "local_file"
+          ]
+        },
+        "default": {
+          "type": [
+            "string",
+            "integer",
+            "number",
+            "boolean"
+          ]
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "min": {
+          "type": "number"
+        },
+        "max": {
+          "type": "number"
+        },
+        "step": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/select_option"
+          }
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "root": {
+          "type": "string",
+          "minLength": 1
+        },
+        "allowed_extensions": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^\\.[a-z0-9]+$"
+          }
+        },
+        "action_button": {
+          "$ref": "#/$defs/action_button"
+        }
+      }
+    }
+  }
+}
