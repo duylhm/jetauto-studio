@@ -2,7 +2,7 @@
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class SafetyState(StrEnum):
@@ -27,12 +27,12 @@ class BagSessionState(StrEnum):
 
 class ErrorResponse(BaseModel):
     detail: str
-    code: str | None = None
-    offending_publishers: list[str] | None = None
+    code: str = Field(default_factory=str)
+    offending_publishers: list[str] = Field(default_factory=list)
 
 
 class SystemHealthResponse(BaseModel):
-    status: Literal["ok"] = "ok"
+    status: Literal["ok"]
     version: str
     host: str
     pid: int

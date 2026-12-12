@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
 
 from app.api.system import router
 from app.config import InstanceLock, StudioSettings
@@ -45,4 +46,18 @@ def create_app(settings: StudioSettings, pick_folder_fn=None, **overrides) -> Fa
                        allow_headers=["Authorization", "Content-Type"])
     app.add_middleware(SecurityMiddleware, settings=settings)
     app.include_router(router)
+
+    def openapi():
+        if app.openapi_schema is None:
+            schema = get_openapi(title=app.title, version=app.version, routes=app.routes)
+            # Authentication is enforced by ASGI middleware, outside FastAPI dependencies.
+            schema.setdefault("components", {}).setdefault("securitySchemes", {})["BearerAuth"] = {
+                "type": "http", "scheme": "bearer",
+                "description": "Per-session random 32-byte hex token minted by scripts/start.ps1",
+            }
+            schema["security"] = [{"BearerAuth": []}]
+            app.openapi_schema = schema
+        return app.openapi_schema
+
+    app.openapi = openapi
     return app

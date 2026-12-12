@@ -6,6 +6,14 @@ from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket
 
 from app.config import StudioSettings
+from app.models.schemas import ErrorResponse
+
+
+# Shared OpenAPI documentation for protected routers; middleware enforces these errors.
+PROTECTED_RESPONSES = {
+    401: {"model": ErrorResponse, "description": "Missing or invalid per-session Bearer token"},
+    403: {"model": ErrorResponse, "description": "Untrusted Origin or Host header"},
+}
 
 
 def _token_matches(token: str | None, settings: StudioSettings) -> bool:

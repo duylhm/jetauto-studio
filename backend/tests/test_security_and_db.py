@@ -8,12 +8,37 @@ from starlette.websockets import WebSocket
 from app.config import InstanceLock, StudioSettings
 from app.db import StudioDB
 from app.main import create_app
+from app.models.schemas import SystemHealthResponse
 from app.security import verify_ws_auth
 
 
 def settings_for(tmp_path):
     return StudioSettings(session_token="secret-tok", db_path=tmp_path / "s.db",
                           lockfile_path=tmp_path / "s.lock")
+
+
+def test_generated_openapi_matches_frozen_security_and_health_contract(tmp_path):
+    schema = create_app(settings_for(tmp_path)).openapi()
+    bearer = schema["components"]["securitySchemes"]["BearerAuth"]
+    assert bearer["type"] == "http"
+    assert bearer["scheme"] == "bearer"
+    assert schema["security"] == [{"BearerAuth": []}]
+    health = schema["paths"]["/api/system/health"]["get"]
+    assert health["security"] == []
+    picker = schema["paths"]["/api/system/pick-folder"]["post"]
+    assert picker.get("security", schema["security"]) == [{"BearerAuth": []}]
+    for status in ("401", "403"):
+        assert picker["responses"][status]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/ErrorResponse"
+        }
+    error = schema["components"]["schemas"]["ErrorResponse"]
+    assert error["required"] == ["detail"]
+    assert error["properties"]["detail"]["type"] == "string"
+    assert error["properties"]["code"]["type"] == "string"
+    assert error["properties"]["offending_publishers"]["type"] == "array"
+    assert error["properties"]["offending_publishers"]["items"]["type"] == "string"
+    assert "status" in schema["components"]["schemas"]["SystemHealthResponse"]["required"]
+    assert "status" in SystemHealthResponse.model_json_schema()["required"]
 
 
 def test_single_instance_lock_blocks_second_owner(tmp_path):
