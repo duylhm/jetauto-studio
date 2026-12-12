@@ -9,7 +9,17 @@ param(
 
     [Parameter(Mandatory = $false)]
     [Alias("Base")]
-    [string]$BaseRef = ""
+    [string]$BaseRef = "",
+
+    [Parameter(Mandatory = $false)]
+    [Alias("Head")]
+    [string]$HeadRef = "HEAD",
+
+    [Parameter(Mandatory = $false)]
+    [string]$RepoRoot = "",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$AllowEmpty
 )
 
 Set-StrictMode -Version Latest
@@ -38,10 +48,25 @@ if ($Paths.Count -gt 0) {
     }
 }
 elseif (-not [string]::IsNullOrWhiteSpace($BaseRef)) {
-    $repoRoot = Split-Path -Parent $PSScriptRoot
-    $gitOutput = & git -C $repoRoot diff --name-only "$BaseRef...HEAD" 2>&1
+    $resolvedRepoRoot = ""
+    if (-not [string]::IsNullOrWhiteSpace($RepoRoot)) {
+        $resolvedRepoRoot = $RepoRoot
+    }
+    else {
+        $pwdPath = (Get-Location).Path
+        $cwdTopLevel = & git -C $pwdPath rev-parse --show-toplevel 2>$null
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace("$cwdTopLevel")) {
+            $resolvedRepoRoot = "$cwdTopLevel".Trim()
+        }
+        else {
+            $resolvedRepoRoot = Split-Path -Parent $PSScriptRoot
+        }
+    }
+
+    $diffRange = "$BaseRef...$HeadRef"
+    $gitOutput = & git -C $resolvedRepoRoot diff --name-only $diffRange 2>&1
     if ($LASTEXITCODE -ne 0) {
-        Write-Error "git diff failed for BaseRef '$BaseRef': $($gitOutput -join [Environment]::NewLine)"
+        Write-Error "git diff failed for range '$diffRange' in '$resolvedRepoRoot': $($gitOutput -join [Environment]::NewLine)"
         exit 1
     }
     foreach ($line in $gitOutput) {
@@ -49,6 +74,11 @@ elseif (-not [string]::IsNullOrWhiteSpace($BaseRef)) {
         if (-not [string]::IsNullOrWhiteSpace($trimmed)) {
             $CandidatePaths.Add($trimmed)
         }
+    }
+
+    if ($CandidatePaths.Count -eq 0 -and -not $AllowEmpty.IsPresent) {
+        Write-Output "SCOPE CHECK FAILED (empty diff: 0 changed files in '$diffRange' at '$resolvedRepoRoot'). Pass -HeadRef <worker_branch> or -AllowEmpty when 0 changes are intentional."
+        exit 1
     }
 }
 else {

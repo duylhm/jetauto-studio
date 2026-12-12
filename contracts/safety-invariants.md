@@ -44,7 +44,8 @@ Valid `SafetyState` values:
 
 | Current State | Event | Guard Condition | Next State | Mandatory Actions |
 | :--- | :--- | :--- | :--- | :--- |
-| *(Boot / WS or SSH Reconnect)* | Startup or link reconnect | Always | `DISARMED` | Publish `Twist(0, 0, 0)`, **never auto-resume**, reconcile live state from robot. |
+| *(Cold Robot Boot)* | Robot safety gate startup | Always | `DISARMED` | Initialize actuator output to `Twist(0, 0, 0)`, **never auto-resume**. |
+| *(WS or SSH Reconnect)* | Link reconnect from any state | Reconcile live robot state | `DISARMED` *(from `DISARMED` / `ARMED_*`)*; **preserves `ESTOP_LATCHED` or `FAULT_LOCKED`** *(if latched)* | Publish `Twist(0, 0, 0)`, revoke any `ARMED_MANUAL` / `ARMED_AUTONOMOUS` lease immediately (**never auto-resume**), and preserve `ESTOP_LATCHED` or `FAULT_LOCKED` when reconciled from the robot until explicit `CLEAR_LATCH`. |
 | `DISARMED` | `ARM_MANUAL` | Zero competing publishers on `/jetauto_controller/cmd_vel`, no active hardware fault, caller holds `control_lease_id` | `ARMED_MANUAL` | Issue `manual_lease`, record `session_epoch`, start `250 ms` monotonic lease timer. |
 | `DISARMED` | `ARM_AUTONOMOUS` | Zero competing publishers, preflight pass, runner achieved **Real Readiness** (`>= 1` fresh inference for `(trial_id, generation_id)`), sensor watchdog healthy | `ARMED_AUTONOMOUS` | Issue `auto_lease` bound to `(trial_id, generation_id)`, enable `/jetauto_studio/cmd_vel_auto` with `1000 ms` lease. |
 | `ARMED_MANUAL` | Lease expiry (`> 250 ms`), `DISARM`, controller tab disconnect, `blur` / `visibilitychange`, or Wi-Fi drop | — | `DISARMED` | Gate outputs `Twist(0, 0, 0)` immediately and revokes `manual_lease`. |
@@ -77,3 +78,14 @@ All tiers (`robot_side/safety_constants.py`, `backend/app/config.py`, `frontend/
 | `recorder_auto_stop_mb` | `1280 MiB` | `job_supervisor` polls every `2 s` and sends `SIGINT` to `recorder` jobs below `1280 MiB` | Gracefully finalizes `.bag` index `256 MiB` before `rosbag`'s `1024 MiB` hard abort. |
 | `bag_finalize_timeout_sec` | `20 s` | Wait up to `20 s` after `SIGINT` for `exit_code == 0` and `.bag.active` disappearance | On timeout or corrupt verification, transitions to `RECOVERY_NEEDED` and **never deletes** remote files. |
 | `robot_mem_available_min_mb` | `900 MiB` | Block GPU model launch when `/proc/meminfo` `MemAvailable < 900 MiB` | **ZRAM/Swap MUST NEVER be counted** toward free CUDA memory on Jetson Nano 4GB. |
+
+---
+
+## 5. Durable `.bag` Verification & Remote Deletion-Receipt Precondition
+
+Remote `.bag` deletion on the robot is **strictly forbidden** unless a `VERIFIED` deletion receipt is persisted in SQLite (`backend/data/studio.db`, table `deletion_receipts`) proving ALL of the following preconditions:
+1. Exact cryptographic digest match: `remote_sha256 == local_sha256`.
+2. Verified ROS1 bag readability via `rosbags` index check (`rosbags.rosbag1.Reader`) with `connections > 0` and `message_count > 0` prior to atomic `.bag.part` → `.bag` rename.
+3. Explicit operator opt-in: `auto_delete_robot_copy == true`.
+
+If SHA-256 verification fails, `rosbags` index parsing fails, `message_count == 0`, or `.bag.active` persists past `20 s`, the session MUST transition to `RECOVERY_NEEDED` and leave the robot copy untouched.

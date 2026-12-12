@@ -74,6 +74,7 @@ def test_codex_config_and_roles_schema():
         "robot_ros_engineer",
         "qa_safety_reviewer",
         "check_scope.ps1",
+        "-HeadRef wt/<role>-<task>",
         "CCR_NEEDED",
     ]:
         assert required_term in agents_md
@@ -93,7 +94,7 @@ def test_codex_config_and_roles_schema():
         assert pattern in gitignore
 
 
-def test_check_scope_enforces_role_boundaries():
+def test_check_scope_enforces_role_boundaries(tmp_path):
     script = str(ROOT / "scripts" / "check_scope.ps1")
     ok = subprocess.run(
         [
@@ -177,6 +178,111 @@ def test_check_scope_enforces_role_boundaries():
     )
     assert bad_qa.returncode == 1
     assert "backend/app/main.py" in (bad_qa.stdout + bad_qa.stderr)
+
+    # Verify real git pre-merge workflow with -BaseRef, -HeadRef, -RepoRoot / $PWD, and empty-diff fail-closed
+    repo_dir = tmp_path / "git_scope_repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@jetauto.local"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Scope Test"], cwd=repo_dir, check=True)
+
+    (repo_dir / "README.md").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo_dir, check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Worker branch 1: compliant backend_engineer changes
+    subprocess.run(["git", "checkout", "-b", "wt/backend_engineer-task4"], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "backend" / "app").mkdir(parents=True)
+    (repo_dir / "backend" / "app" / "main.py").write_text("app = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "backend/app/main.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "backend work"], cwd=repo_dir, check=True, capture_output=True)
+
+    # Worker branch 2: out-of-scope frontend file touched by backend_engineer
+    subprocess.run(["git", "checkout", "-b", "wt/backend_engineer-bad", base_sha], cwd=repo_dir, check=True, capture_output=True)
+    (repo_dir / "frontend" / "src").mkdir(parents=True)
+    (repo_dir / "frontend" / "src" / "App.tsx").write_text("export {};\n", encoding="utf-8")
+    subprocess.run(["git", "add", "frontend/src/App.tsx"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "bad scope"], cwd=repo_dir, check=True, capture_output=True)
+
+    # Return root repo HEAD to base_sha (simulating orchestrator pre-merge state)
+    subprocess.run(["git", "checkout", "main"], cwd=repo_dir, check=True, capture_output=True)
+
+    # 1. Empty diff (base_sha...HEAD on main) MUST fail closed without -AllowEmpty
+    empty_diff = subprocess.run(
+        ["pwsh", "-NoProfile", "-File", script, "-Role", "backend_engineer", "-BaseRef", base_sha],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+    )
+    assert empty_diff.returncode == 1
+    assert "0 changed file" in (empty_diff.stdout + empty_diff.stderr).lower() or "empty" in (empty_diff.stdout + empty_diff.stderr).lower()
+
+    # 2. Empty diff WITH -AllowEmpty succeeds (e.g., read-only qa_safety_reviewer)
+    empty_allowed = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-File",
+            script,
+            "-Role",
+            "qa_safety_reviewer",
+            "-BaseRef",
+            base_sha,
+            "-HeadRef",
+            "main",
+            "-AllowEmpty",
+        ],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+    )
+    assert empty_allowed.returncode == 0, empty_allowed.stdout + empty_allowed.stderr
+
+    # 3. Pre-merge check of compliant worker branch from $PWD git working tree
+    git_ok = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-File",
+            script,
+            "-Role",
+            "backend_engineer",
+            "-BaseRef",
+            base_sha,
+            "-HeadRef",
+            "wt/backend_engineer-task4",
+        ],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+    )
+    assert git_ok.returncode == 0, git_ok.stdout + git_ok.stderr
+
+    # 4. Pre-merge check of violating worker branch using explicit -RepoRoot from outside repo
+    git_bad = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-File",
+            script,
+            "-Role",
+            "backend_engineer",
+            "-BaseRef",
+            base_sha,
+            "-HeadRef",
+            "wt/backend_engineer-bad",
+            "-RepoRoot",
+            str(repo_dir),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert git_bad.returncode == 1
+    assert "frontend/src/App.tsx" in (git_bad.stdout + git_bad.stderr)
 
 
 def test_contracts_parse_cleanly():
@@ -276,3 +382,33 @@ def test_contracts_parse_cleanly():
     for doc_name in ["ws-events.md", "safety-invariants.md", "sensor-frames.md"]:
         content = (ROOT / "contracts" / doc_name).read_text("utf-8")
         assert len(content.strip()) > 200
+
+    # ProfileDefinition in OpenAPI must expose sensor_contract matching profile.schema.json
+    profile_def_props = openapi["components"]["schemas"]["ProfileDefinition"]["properties"]
+    assert "sensor_contract" in profile_def_props
+
+    # BagSessionRecord in OpenAPI and bag.state.session in ws-events.md must share identical field names
+    ws_md = (ROOT / "contracts" / "ws-events.md").read_text("utf-8")
+    bag_section = ws_md.split("### 3.6 `bag.state`", 1)[1].split("### 3.7", 1)[0]
+    bag_json_str = bag_section.split("```json", 1)[1].split("```", 1)[0]
+    bag_frame = json.loads(bag_json_str)
+    openapi_bag_props = set(openapi["components"]["schemas"]["BagSessionRecord"]["properties"].keys())
+    assert set(bag_frame["session"].keys()) == openapi_bag_props
+
+    # Safety reconnect invariant must preserve ESTOP_LATCHED / FAULT_LOCKED (never wipe latches on reconnect)
+    safety_md = (ROOT / "contracts" / "safety-invariants.md").read_text("utf-8")
+    assert "*(Boot / WS or SSH Reconnect)*" not in safety_md
+    assert "preserves `ESTOP_LATCHED` or `FAULT_LOCKED`" in safety_md
+
+    # Explicit .bag deletion-receipt precondition codified in safety-invariants.md and openapi.yaml
+    for required_receipt_clause in [
+        "backend/data/studio.db",
+        "remote_sha256 == local_sha256",
+        "message_count > 0",
+        "auto_delete_robot_copy == true",
+    ]:
+        assert required_receipt_clause in safety_md
+        stop_bag_op = json.dumps(openapi["paths"]["/api/bags/{session_id}/stop"]["post"])
+        bag_record_schema = json.dumps(openapi["components"]["schemas"]["BagSessionRecord"])
+        assert required_receipt_clause in stop_bag_op
+        assert required_receipt_clause in bag_record_schema

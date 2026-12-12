@@ -543,6 +543,13 @@ paths:
       operationId: stopAndSyncBagSession
       tags: [bags]
       summary: Send SIGINT, await .bag.active finalization, pull via SFTP .part, verify SHA-256 + rosbags index
+      description: >
+        Sends SIGINT_ONLY to the isolated recorder PGID, waits up to 20 s for exit_code == 0 and
+        .bag.active disappearance, transfers via SFTP .bag.part, and verifies integrity.
+        Remote .bag deletion is strictly forbidden unless a VERIFIED deletion receipt is persisted
+        in SQLite (backend/data/studio.db) proving remote_sha256 == local_sha256, readable rosbags
+        index with message_count > 0, and auto_delete_robot_copy == true. Any finalization timeout
+        or corrupt transfer transitions to RECOVERY_NEEDED without deleting the remote copy.
       parameters:
         - name: session_id
           in: path
@@ -1131,6 +1138,40 @@ components:
             endpoint:
               type: string
 
+    ProfileSensorStreamSpec:
+      type: object
+      required: [topic, msg_type, frame_id]
+      properties:
+        topic:
+          type: string
+        msg_type:
+          type: string
+        frame_id:
+          type: string
+        encoding:
+          type: ["string", "null"]
+        unit:
+          type: ["string", "null"]
+
+    ProfileSensorContract:
+      type: object
+      required: [streams, max_timestamp_skew_sec, on_sensor_loss]
+      properties:
+        streams:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/ProfileSensorStreamSpec"
+        max_timestamp_skew_sec:
+          type: number
+          exclusiveMinimum: 0
+        sync_policy:
+          type: ["string", "null"]
+          enum: [approximate_time, latest_fresh_drop_stale, null]
+        on_sensor_loss:
+          type: string
+          enum: [fault_lock, soft_stop]
+
     ProfileDefinition:
       type: object
       required:
@@ -1171,6 +1212,10 @@ components:
           type: object
         artifacts:
           type: ["object", "null"]
+        sensor_contract:
+          anyOf:
+            - $ref: "#/components/schemas/ProfileSensorContract"
+            - type: "null"
         ui_extension_id:
           type: ["string", "null"]
         bag_preset:
@@ -1321,6 +1366,11 @@ components:
 
     BagSessionRecord:
       type: object
+      description: >
+        Durable SQLite bag session record (backend/data/studio.db). Remote .bag deletion is strictly
+        forbidden unless a VERIFIED deletion receipt is persisted in SQLite (backend/data/studio.db)
+        proving remote_sha256 == local_sha256, readable rosbags index with message_count > 0, and
+        auto_delete_robot_copy == true.
       required:
         - session_id
         - experiment_group
@@ -1360,6 +1410,10 @@ components:
         remote_deleted:
           type: boolean
           default: false
+          description: >
+            True only after remote cleanup completes following a persisted VERIFIED deletion receipt
+            in backend/data/studio.db (remote_sha256 == local_sha256, message_count > 0, and
+            auto_delete_robot_copy == true).
         error_message:
           type: ["string", "null"]
         created_at:

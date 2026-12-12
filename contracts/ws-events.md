@@ -206,7 +206,7 @@ Broadcast on autonomous runner lifecycle changes (`/jetauto_studio/runner_status
 ```
 
 ### 3.6 `bag.state`
-Broadcast whenever a `.bag` recording/transfer session transitions across `RESERVED` → `RECORDING` → `FINALIZING` → `FINALIZED` → `TRANSFERRING` → `VERIFIED` → `CLEANUP_DONE` (or `RECOVERY_NEEDED` / `FAILED`).
+Broadcast whenever a `.bag` recording/transfer session transitions across `RESERVED` → `RECORDING` → `FINALIZING` → `FINALIZED` → `TRANSFERRING` → `VERIFIED` → `CLEANUP_DONE` (or `RECOVERY_NEEDED` / `FAILED`). `session` conforms 1-to-1 to `BagSessionRecord` in `contracts/openapi.yaml`.
 ```json
 {
   "type": "bag.state",
@@ -217,12 +217,17 @@ Broadcast whenever a `.bag` recording/transfer session transitions across `RESER
     "preset_id": "short_horizon_rgb_lidar",
     "state": "VERIFIED",
     "robot_path": "/home/jetauto/bags/exp1/short_01_vint01.bag",
-    "pc_path": "C:/Users/nduy1/Desktop/jetauto_bags_copy/exp1/short_01_vint01.bag",
-    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "pc_dest_dir": "C:/Users/nduy1/Desktop/jetauto_bags_copy/exp1",
+    "pc_final_path": "C:/Users/nduy1/Desktop/jetauto_bags_copy/exp1/short_01_vint01.bag",
+    "remote_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "local_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "size_bytes": 48234496,
     "message_count": 1840,
     "auto_delete_robot_copy": false,
-    "error_message": null
+    "remote_deleted": false,
+    "error_message": null,
+    "created_at": "2026-12-12T14:30:00Z",
+    "updated_at": "2026-12-12T14:31:15Z"
   }
 }
 ```

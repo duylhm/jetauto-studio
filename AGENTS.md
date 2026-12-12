@@ -33,11 +33,11 @@ Do NOT spawn all 4 subagents for localized changes:
 2. **Phase 2 — Isolated Git Worktree Execution (Parallel Workers):**
    - Each parallel worker operates in its own Git worktree/branch (`git worktree add .worktrees/<role>-<task> -b wt/<role>-<task> <base_commit>`) branched from the exact same `base_commit` and frozen `contracts/` tree.
 3. **Phase 3 — Pre-Merge Scope Gate & Sequential Merge (`orchestrator`):**
-   - Before merging any worker branch, `orchestrator` MUST run:
+   - Before merging any worker branch `wt/<role>-<task>`, `orchestrator` MUST run:
      ```powershell
-     pwsh -NoProfile -File scripts/check_scope.ps1 -Role <role_name> -BaseRef <base_commit>
+     pwsh -NoProfile -File scripts/check_scope.ps1 -Role <role_name> -BaseRef <base_commit> -HeadRef wt/<role>-<task>
      ```
-   - Any non-zero exit (out-of-scope file touch) rejects the branch immediately.
+   - `check_scope.ps1` diffs `<base_commit>...wt/<role>-<task>` in the current Git repository (or `-RepoRoot`), fails closed (`exit 1`) on an empty diff (`0` changed files) unless `-AllowEmpty` is explicitly passed for read-only audits, and rejects any branch touching out-of-scope paths.
    - `orchestrator` merges compliant branches sequentially onto the integration branch and resolves integration wiring if needed.
 4. **Phase 4 — Integrated Commit QA Audit (`qa_safety_reviewer`):**
    - `qa_safety_reviewer` runs against the **merged integrated commit** (never solely on unmerged feature branches).
