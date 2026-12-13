@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { StudioApiError, StudioClient, resolveSessionToken } from "../src/api/studioClient";
 import { createStudioStore } from "../src/stores/studioStore";
-import type { SafetyState, ServerFrame } from "../src/types/contracts";
+import type { RadarFrame, SafetyState, ServerFrame, TrialStatusFrame } from "../src/types/contracts";
 
 class Socket {
   static OPEN = 1;
@@ -141,6 +141,149 @@ it("ignores an in-flight arm response after WS loss", async () => {
   socket.close();
   await pending;
   expect(store.getState()).toMatchObject({ safetyState: "DISARMED", controlLeaseId: null });
+});
+
+it.each(["DISARMED", "FAULT_LOCKED", "ESTOP_LATCHED"] as const)(
+  "cannot restore manual motion after a same-epoch WS %s", async mode => {
+    const { store, client, socket } = setup();
+    vi.stubGlobal("fetch", async () => Response.json({ safety_state: "ARMED_MANUAL",
+      control_lease_id: "secret", session_epoch: 3, teleop_lease_ms: 250, max_v: 0.22, max_w: 0.55 }));
+    const pending = store.getState().armManual();
+    socket.receive(state("ARMED_MANUAL"));
+    socket.receive(state(mode));
+    await pending;
+    expect(client.sendTeleop(0.1, 0)).toBe(false);
+    expect(store.getState().safetyState).toBe(mode);
+  },
+);
+
+it.each(["clear", "disarm"] as const)("keeps a same-epoch fault over delayed %s", async action => {
+  const { store, socket } = setup();
+  socket.receive(state(action === "clear" ? "ESTOP_LATCHED" : "ARMED_MANUAL"));
+  vi.stubGlobal("fetch", async () => Response.json({
+    safety_state: "DISARMED", session_epoch: 4, config_revision: 1,
+  }));
+  const pending = action === "clear" ? store.getState().clearLatch(true) : store.getState().disarm();
+  socket.receive(state("DISARMED", 4));
+  socket.receive({ ...state("FAULT_LOCKED", 4), fault_reason: "stagnant stamp" });
+  await pending;
+  expect(store.getState()).toMatchObject({ safetyState: "FAULT_LOCKED", faultReason: "stagnant stamp" });
+});
+
+it("rejects autonomous launch locally while E-STOP is pending", async () => {
+  const { client } = setup();
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json({}));
+  vi.stubGlobal("fetch", fetch);
+  client.sendEstop();
+  await expect(client.launchProfileTrial("vint", { client_id: "tab", parameters: {} })).rejects.toThrow(/E-STOP/);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("preserves absent radar snapshots and invalid beams at their original indices", () => {
+  const { store, socket } = setup();
+  const initial: RadarFrame = { type: "telemetry.radar", odom: null, scan: null, waypoint: null,
+    extrinsics: { dx: 0, dy: 0, yaw_offset_rad: 0 } };
+  socket.receive(initial);
+  expect(store.getState().latestRadar).toEqual(initial);
+  socket.receive({ ...initial, scan: { frame_id: "laser", angle_min: -1, angle_max: 1, angle_increment: 1,
+    range_min: 0.1, range_max: 10, ranges: [1, null, 2], stamp_sec: 123 } });
+  expect(store.getState().latestRadar?.scan?.ranges).toEqual([1, null, 2]);
+});
+
+function trial(trial_id: string, generation_id: number, runner_state = "READY"): TrialStatusFrame {
+  return { type: "trial.status", trial_id, generation_id, runner_state, profile_id: "vint",
+    close_hits: 0, confirm_frames: 2, message: "", stamp_ms: 123 };
+}
+
+it.each(["ESTOP_LATCHED", "FAULT_LOCKED", "DISARMED"] as const)(
+  "invalidates trial identity across %s and a subsequent clear", mode => {
+    const { store, socket } = setup();
+    socket.receive({ ...state("ARMED_AUTONOMOUS"), active_trial_id: "a", generation_id: 3 });
+    socket.receive(trial("a", 3));
+    expect(store.getState().activeTrial?.trial_id).toBe("a");
+    socket.receive({ ...state(mode), generation_id: 3 });
+    socket.receive(trial("a", 3));
+    expect(store.getState().activeTrial).toBeNull();
+    socket.receive({ ...state("DISARMED", 4), generation_id: 3 });
+    socket.receive(trial("a", 3, "CONTEXT_FILLING"));
+    expect(store.getState().activeTrial).toBeNull();
+    socket.receive(trial("b", 4, "LOADING"));
+    expect(store.getState().activeTrial?.trial_id).toBe("b");
+  },
+);
+
+it("remembers a closed generation even if its first status was delayed", () => {
+  const { store, socket } = setup();
+  socket.receive({ ...state("DISARMED"), generation_id: 5 });
+  socket.receive(trial("a", 5, "READY"));
+  expect(store.getState().activeTrial).toBeNull();
+});
+
+it("closes a trial on REST disarm without waiting for a WS echo", async () => {
+  const { store, socket } = setup();
+  socket.receive({ ...state("ARMED_AUTONOMOUS"), generation_id: 1, active_trial_id: "a" });
+  socket.receive(trial("a", 1));
+  vi.stubGlobal("fetch", async () => Response.json({
+    safety_state: "DISARMED", session_epoch: 4, config_revision: 1,
+  }));
+  await store.getState().disarm();
+  expect(store.getState().activeTrial).toBeNull();
+  socket.receive(trial("a", 1));
+  expect(store.getState().activeTrial).toBeNull();
+});
+
+it("closes only the stopped trial when its REST confirmation precedes the safety broadcast", async () => {
+  const { store, socket, client } = setup();
+  vi.stubGlobal("fetch", async () => Response.json({ trial_id: "a", stopped: true, safety_state: "DISARMED" }));
+  socket.receive(trial("a", 1));
+  await client.stopProfileTrial("a");
+  socket.receive(trial("a", 1, "CONTEXT_FILLING"));
+  expect(store.getState().activeTrial).toBeNull();
+  const duplicate = client.stopProfileTrial("a");
+  socket.receive(trial("b", 2));
+  await duplicate;
+  expect(store.getState().activeTrial?.trial_id).toBe("b");
+});
+
+it("invalidates statuses first seen while latched even after clear", () => {
+  const { store, socket } = setup();
+  socket.receive(state("ESTOP_LATCHED"));
+  socket.receive(trial("a", 3));
+  expect(store.getState().activeTrial).toBeNull();
+  socket.receive(state("DISARMED", 4));
+  socket.receive(trial("a", 3));
+  expect(store.getState().activeTrial).toBeNull();
+});
+
+it("rejects stale and mismatched statuses without clearing a newer trial", () => {
+  const { store, socket } = setup();
+  socket.receive(trial("a", 1));
+  socket.receive({ ...state("ARMED_AUTONOMOUS"), active_trial_id: "b", generation_id: 2 });
+  socket.receive(trial("other", 2));
+  expect(store.getState().activeTrial).toBeNull();
+  socket.receive(trial("b", 2));
+  socket.receive(trial("a", 1, "LOADING"));
+  expect(store.getState().activeTrial?.trial_id).toBe("b");
+  socket.receive(trial("a", 1, "FAULT"));
+  expect(store.getState().activeTrial?.trial_id).toBe("b");
+});
+
+it.each(["REACHED_GOAL", "FAULT", "STOPPED", "disconnect"])("ignores late READY after %s", end => {
+  const { store, socket } = setup();
+  socket.receive(trial("a", 1, "LOADING"));
+  expect(store.getState().activeTrial?.trial_id).toBe("a");
+  let current = socket;
+  if (end === "disconnect") {
+    socket.close();
+    vi.advanceTimersByTime(500);
+    current = Socket.all[1];
+    current.receive(welcome);
+  } else {
+    socket.receive(trial("a", 1, end));
+  }
+  expect(store.getState().activeTrial).toBeNull();
+  current.receive(trial("a", 1));
+  expect(store.getState().activeTrial).toBeNull();
 });
 
 it("allows observer E-STOP, rejects motion and falls back to REST offline", async () => {

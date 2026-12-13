@@ -11,6 +11,8 @@ interface StudioStore extends StudioSession {
   faultReason: string | null;
   competingPublishers: string[];
   robotHealth: C.RobotHealthFrame | null;
+  healthReceivedMonoMs: number | null;
+  effectiveCameraAgeSec: number;
   robotStatus: C.RobotStatusResponse | null;
   latestRadar: C.RadarFrame | null;
   activeTrial: C.TrialStatusFrame | null;
@@ -30,6 +32,7 @@ interface StudioStore extends StudioSession {
 }
 
 const MAX_LOG_LINES = 500;
+const noHealth = { robotHealth: null, healthReceivedMonoMs: null, effectiveCameraAgeSec: NaN };
 
 // send() only means queued. Fall back on close or missing latch confirmation.
 function waitForEstop(client: StudioClient): Promise<boolean> {
@@ -47,6 +50,45 @@ function waitForEstop(client: StudioClient): Promise<boolean> {
   });
 }
 
+// Generations strictly increase. Only the highest pair can still be open.
+// A null ID closes that generation too, including across reconnects.
+function createTrialTracker() {
+  let highest = -1;
+  let openId: string | null = null;
+
+  function close(generation = highest) {
+    if (Number.isSafeInteger(generation)) highest = Math.max(highest, generation);
+    openId = null;
+    return null;
+  }
+
+  return (state: StudioStore, session: Readonly<StudioSession>, event?: C.ServerFrame, stoppedTrialId?: string) => {
+    if (!session.wsConnected || isLatched(session.safetyState)) {
+      return close(event?.type === "safety.state" || event?.type === "trial.status" ? event.generation_id : highest);
+    }
+    if (stoppedTrialId === openId) return close();
+    if (event?.type === "safety.state") {
+      const { generation_id, active_trial_id } = event;
+      if (session.safetyState === "DISARMED" || !active_trial_id) return close(generation_id);
+      if (!Number.isSafeInteger(generation_id) || generation_id < highest) return state.activeTrial;
+      if (generation_id === highest && openId === null) return null;
+      highest = generation_id;
+      openId = active_trial_id;
+      return state.activeTrial?.generation_id === highest && state.activeTrial.trial_id === openId
+        ? state.activeTrial : null;
+    }
+    if (session.safetyState === "DISARMED" && state.safetyState !== "DISARMED") return close();
+    if (event?.type !== "trial.status") return state.activeTrial;
+    const { generation_id, trial_id, runner_state } = event;
+    if (!trial_id || !Number.isSafeInteger(generation_id) || generation_id < 0 || generation_id < highest
+      || (generation_id === highest && trial_id !== openId)) return state.activeTrial;
+    if (["REACHED_GOAL", "FAULT", "STOPPED"].includes(runner_state)) return close(generation_id);
+    highest = generation_id;
+    openId = trial_id;
+    return event;
+  };
+}
+
 function frameUpdate(state: StudioStore, event: C.ServerFrame): Partial<StudioStore> {
   switch (event.type) {
     case "session.welcome":
@@ -54,14 +96,13 @@ function frameUpdate(state: StudioStore, event: C.ServerFrame): Partial<StudioSt
     case "safety.state":
       return {
         faultReason: event.fault_reason, competingPublishers: event.competing_publishers,
-        activeTrial: state.activeTrial?.trial_id === event.active_trial_id ? state.activeTrial : null,
       };
     case "robot.health":
-      return { robotHealth: event };
+      return { robotHealth: event, healthReceivedMonoMs: performance.now(), effectiveCameraAgeSec: event.camera_age_sec };
     case "telemetry.radar":
       return { latestRadar: event };
     case "trial.status":
-      return { activeTrial: event.runner_state === "REACHED_GOAL" || event.runner_state === "FAULT" ? null : event };
+      return {};
     case "bag.state":
       return { bagSessions: [event.session, ...state.bagSessions.filter(s => s.session_id !== event.session.session_id)] };
     case "eval.status":
@@ -85,7 +126,7 @@ export function createStudioStore(client: StudioClient) {
 
     return {
       ...client.session, activeTab: "control", setActiveTab: activeTab => set({ activeTab }),
-      robotHealth: null, robotStatus: null, latestRadar: null, activeTrial: null,
+      ...noHealth, robotStatus: null, latestRadar: null, activeTrial: null,
       bagSessions: [], bagPresets: [], evalJobs: [], consoleLogs: [],
       faultReason: null, competingPublishers: [], lastError: null,
 
@@ -120,7 +161,7 @@ export function createStudioStore(client: StudioClient) {
       async disconnectRobot() {
         controller();
         const robotStatus = await client.disconnectRobot();
-        set({ robotStatus, robotHealth: null, latestRadar: null });
+        set({ robotStatus, ...noHealth, latestRadar: null });
       },
       async restartRos() {
         controller();
@@ -134,12 +175,14 @@ export function createStudioStore(client: StudioClient) {
     };
   });
 
-  client.subscribe((session, event) => {
+  const trackTrial = createTrialTracker();
+  client.subscribe((session, event, stoppedTrialId) => {
     store.setState(state => ({
       ...session,
+      activeTrial: trackTrial(state, session, event, stoppedTrialId),
       ...(!isLatched(session.safetyState) && { faultReason: null }),
-      ...(!session.wsConnected && { robotHealth: null, robotStatus: null, latestRadar: null, activeTrial: null }),
       ...(event && frameUpdate(state, event)),
+      ...(!session.wsConnected && { ...noHealth, robotStatus: null, latestRadar: null }),
     }));
   });
   return store;

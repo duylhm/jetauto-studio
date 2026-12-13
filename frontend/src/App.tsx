@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Activity, Boxes, Cable, ChartNoAxesCombined, Database, Joystick, Plug, Terminal, VideoOff } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { TopSafetyBar } from "./components/TopSafetyBar";
+import { cameraHealth, TopSafetyBar } from "./components/TopSafetyBar";
 import { getPanelExtension } from "./extensions/registry";
 import { studioClient, useStudioStore, type StudioTab } from "./stores/studioStore";
 import { isLatched } from "./types/contracts";
@@ -18,6 +18,7 @@ function reportError(error: unknown) {
 }
 
 function SafetyHeader() {
+  const cameraAgeSec = useStudioStore(s => s.effectiveCameraAgeSec);
   const { health, safetyState, isController, wsConnected, fault, epoch, triggerEstop } = useStudioStore(
     useShallow(s => ({
       health: s.robotHealth, safetyState: s.safetyState, isController: s.isController,
@@ -26,36 +27,53 @@ function SafetyHeader() {
   );
   const [clearEpoch, setClearEpoch] = useState<number | null>(null);
   const heldKeys = useRef(new Set<string>());
+  const uncertainKeys = useRef(new Set<string>());
   const stop = useCallback(() => {
     setClearEpoch(null);
     void triggerEstop().catch(reportError);
   }, [triggerEstop]);
 
   useEffect(() => {
+    let focused = true;
+    function focus() { focused = true; }
     function press({ code }: KeyboardEvent) {
       if (["KeyW", "KeyA", "KeyS", "KeyD"].includes(code)) heldKeys.current.add(code);
     }
-    function release({ code }: KeyboardEvent) { heldKeys.current.delete(code); }
+    function release({ code }: KeyboardEvent) {
+      if (!focused || document.hidden) return;
+      heldKeys.current.delete(code);
+      uncertainKeys.current.delete(code);
+    }
     function cancel() {
+      for (const code of heldKeys.current) uncertainKeys.current.add(code);
       heldKeys.current.clear();
       setClearEpoch(null);
     }
+    function blur() {
+      focused = false;
+      cancel();
+    }
+    function visibilityChanged() {
+      if (document.hidden) cancel();
+    }
     window.addEventListener("keydown", press, true);
     window.addEventListener("keyup", release, true);
-    window.addEventListener("blur", cancel);
-    document.addEventListener("visibilitychange", cancel);
+    window.addEventListener("blur", blur);
+    window.addEventListener("focus", focus);
+    document.addEventListener("visibilitychange", visibilityChanged);
     return () => {
       window.removeEventListener("keydown", press, true);
       window.removeEventListener("keyup", release, true);
-      window.removeEventListener("blur", cancel);
-      document.removeEventListener("visibilitychange", cancel);
+      window.removeEventListener("blur", blur);
+      window.removeEventListener("focus", focus);
+      document.removeEventListener("visibilitychange", visibilityChanged);
     };
   }, []);
 
   return <>
     <TopSafetyBar safetyState={safetyState} isController={isController} wsConnected={wsConnected}
       connected={health?.connected} wifiSsid={health?.wifi_ssid} faultReason={fault}
-      cameraHz={health?.camera_hz ?? NaN} cameraAgeSec={health?.camera_age_sec ?? NaN}
+      cameraHz={health?.camera_hz ?? NaN} cameraAgeSec={cameraAgeSec} cameraStatus={health?.camera_status}
       memAvailableMib={health?.mem_available_mib ?? NaN} diskFreeMib={health?.disk_free_mib ?? NaN}
       onEstop={stop} onClearLatch={() => setClearEpoch(epoch)} />
     {clearEpoch === epoch && isLatched(safetyState) && isController && (
@@ -64,7 +82,8 @@ function SafetyHeader() {
         <button onClick={() => setClearEpoch(null)}>Cancel</button>
         <button onClick={() => {
           setClearEpoch(null);
-          void useStudioStore.getState().clearLatch(heldKeys.current.size === 0).catch(reportError);
+          const keysIdle = heldKeys.current.size === 0 && uncertainKeys.current.size === 0;
+          void useStudioStore.getState().clearLatch(keysIdle).catch(reportError);
         }}>Confirm clear</button>
       </div>
     )}
@@ -147,6 +166,8 @@ function Navigation() {
 }
 
 function Workspace({ tab }: { tab: StudioTab }) {
+  const cameraOnline = useStudioStore(({ robotHealth: h, effectiveCameraAgeSec }) =>
+    h?.connected && cameraHealth(h.camera_hz, effectiveCameraAgeSec, h.camera_status) !== "fault");
   const { health, connected, trial, bag, job } = useStudioStore(useShallow(s => ({
     health: s.robotHealth, connected: s.wsConnected, trial: s.activeTrial,
     bag: s.bagSessions[0], job: s.evalJobs[0],
@@ -176,7 +197,7 @@ function Workspace({ tab }: { tab: StudioTab }) {
         <LinkStatus label="Studio WebSocket" online={connected} />
         <LinkStatus label="Robot SSH" online={health?.ssh_connected} />
         <LinkStatus label="ROS bridge" online={health?.rosbridge_connected} />
-        <LinkStatus label="Camera stream" online={health?.connected && health.camera_status !== "fault"} />
+        <LinkStatus label="Camera stream" online={cameraOnline} />
       </dl>
     </section>
   </div>;
@@ -205,7 +226,16 @@ export default function App({ extensionId }: { extensionId?: string }) {
   const Panel = extensionId ? getPanelExtension(extensionId)?.component : undefined;
   useEffect(() => {
     studioClient.connect();
-    return () => studioClient.disconnect();
+    const timer = window.setInterval(() => {
+      const { robotHealth, healthReceivedMonoMs } = useStudioStore.getState();
+      if (!robotHealth || healthReceivedMonoMs === null) return;
+      const elapsed = (performance.now() - healthReceivedMonoMs) / 1000;
+      useStudioStore.setState({ effectiveCameraAgeSec: robotHealth.camera_age_sec + elapsed });
+    }, 250);
+    return () => {
+      window.clearInterval(timer);
+      studioClient.disconnect();
+    };
   }, []);
   return <>
     <SafetyHeader />

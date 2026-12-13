@@ -54,7 +54,7 @@ export interface StudioSession {
   configRevision: number;
 }
 
-type Listener = (session: Readonly<StudioSession>, frame?: C.ServerFrame) => void;
+type Listener = (session: Readonly<StudioSession>, frame?: C.ServerFrame, stoppedTrialId?: string) => void;
 type Options = { baseUrl?: string; clientId?: string; token?: string };
 
 export class StudioClient implements C.StudioRestApi {
@@ -64,6 +64,7 @@ export class StudioClient implements C.StudioRestApi {
   private retryTimer?: ReturnType<typeof setTimeout>;
   private retryDelay = 500;
   private seq = 0;
+  private wsSafetyRevision = 0;
   // Inhibit locally without displaying an unconfirmed latch as robot state.
   private stopPending = false;
   private readonly listeners = new Set<Listener>();
@@ -125,9 +126,11 @@ export class StudioClient implements C.StudioRestApi {
   private async transition<T extends C.ArmManualResponse | C.SafetyStateResponse>(path: string, body?: object) {
     const socket = this.socket;
     const lease = this.current.controlLeaseId;
+    const revision = this.wsSafetyRevision;
     const result = await this.request<T>("POST", path, body);
-    // An older REST reply must never resurrect authority after a newer WS event.
+    // Watchdog disarms and faults can share the epoch of the original command.
     if (socket !== this.socket || result.session_epoch < this.current.sessionEpoch) return result;
+    if (revision !== this.wsSafetyRevision && result.session_epoch === this.current.sessionEpoch) return result;
     if ("teleop_lease_ms" in result) {
       if (lease && lease === this.current.controlLeaseId && !isLatched(this.current.safetyState)) {
         this.update({ safetyState: result.safety_state, sessionEpoch: result.session_epoch,
@@ -215,11 +218,17 @@ export class StudioClient implements C.StudioRestApi {
   }
 
   launchProfileTrial(profile_id: string, body: C.ProfileLaunchRequest): Promise<C.TrialLaunchResponse> {
+    if (this.stopPending) return Promise.reject(new Error("E-STOP has not been confirmed."));
     return this.request("POST", `/api/profiles/${segment(profile_id)}/launch`, body);
   }
 
-  stopProfileTrial(trial_id: string, body?: C.TrialStopRequest): Promise<C.TrialStopResponse> {
-    return this.request("POST", `/api/profiles/runs/${segment(trial_id)}/stop`, body);
+  async stopProfileTrial(trial_id: string, body?: C.TrialStopRequest): Promise<C.TrialStopResponse> {
+    const socket = this.socket;
+    const result = await this.request<C.TrialStopResponse>("POST", `/api/profiles/runs/${segment(trial_id)}/stop`, body);
+    if (socket === this.socket && result.stopped && result.trial_id === trial_id) {
+      for (const listener of this.listeners) listener(this.current, undefined, trial_id);
+    }
+    return result;
   }
 
   listBagSessions(): Promise<C.BagSessionListResponse> {
@@ -319,6 +328,7 @@ export class StudioClient implements C.StudioRestApi {
     const owner = frame.lease_owner_client_id;
     const controller = owner === clientId && typeof proof === "string" && proof.length > 0;
     const state = frame.safety_state;
+    this.wsSafetyRevision++;
     this.update({
       wsConnected: true, role: controller ? "controller" : "observer",
       isController: controller, controlLeaseId: controller ? proof : null,

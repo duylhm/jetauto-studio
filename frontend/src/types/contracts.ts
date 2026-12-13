@@ -551,26 +551,39 @@ export interface LaserScanFrame {
   angle_increment: number;
   range_min: number;
   range_max: number;
-  ranges: number[];
+  ranges: Array<number | null>;
   stamp_sec: number;
 }
 
-export interface RadarFrame {
+export interface RadarOdomFrame {
+  x: number;
+  y: number;
+  yaw_rad: number;
+  vx: number;
+  wz: number;
+  stamp_sec: number;
+}
+
+export interface RadarWaypointFrame {
+  dx: number;
+  dy: number;
+  hx: number;
+  hy: number;
+  trial_id: string;
+  generation_id: number;
+  stamp_ms: number;
+  expiry_ms: number;
+}
+
+export interface TelemetryRadarFrame {
   type: "telemetry.radar";
-  odom: { x: number; y: number; yaw_rad: number; vx: number; wz: number; stamp_sec: number };
-  scan: LaserScanFrame;
-  waypoint: {
-    dx: number;
-    dy: number;
-    hx: number;
-    hy: number;
-    trial_id: string;
-    generation_id: number;
-    stamp_ms: number;
-    expiry_ms: number;
-  } | null;
+  odom: RadarOdomFrame | null;
+  scan: LaserScanFrame | null;
+  waypoint: RadarWaypointFrame | null;
   extrinsics: { dx: number; dy: number; yaw_offset_rad: number };
 }
+
+export type RadarFrame = TelemetryRadarFrame;
 
 export interface TrialStatusFrame {
   type: "trial.status";

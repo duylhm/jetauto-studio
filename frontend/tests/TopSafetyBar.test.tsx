@@ -78,6 +78,13 @@ it.each([
   expect(screen.getByTestId("camera-health-badge").dataset.status).toBe(status);
 });
 
+it.each(["warn", "fault"] as const)("keeps backend camera %s even with fresh readings", cameraStatus => {
+  const { rerender } = render(<TopSafetyBar {...props} cameraHz={25} cameraAgeSec={0.04} cameraStatus={cameraStatus} />);
+  expect(screen.getByTestId("camera-health-badge").dataset.status).toBe(cameraStatus);
+  rerender(<TopSafetyBar {...props} cameraAgeSec={1.1} cameraStatus={cameraStatus} />);
+  expect(screen.getByTestId("camera-health-badge").dataset.status).toBe("fault");
+});
+
 it.each([[899, 1535, "fault", "fault"], [900, 1536, "healthy", "warn"], [901, 2560, "healthy", "healthy"]] as const)(
   "classifies memory %s and disk %s in MiB", (mem, disk, memStatus, diskStatus) => {
     render(<TopSafetyBar {...props} memAvailableMib={mem} diskFreeMib={disk} />);

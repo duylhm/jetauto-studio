@@ -10,6 +10,7 @@ export interface TopSafetyBarProps {
   safetyState: SafetyState;
   cameraHz: number;
   cameraAgeSec: number;
+  cameraStatus?: TopicHealthStatus["status"] | null;
   memAvailableMib: number;
   diskFreeMib: number;
   isController: boolean;
@@ -28,9 +29,10 @@ function isEditable(target: EventTarget | null) {
   );
 }
 
-function cameraHealth(hz: number, age: number): TopicHealthStatus["status"] {
-  if (!Number.isFinite(hz) || !Number.isFinite(age) || hz < CAMERA_MIN_HZ || age > CAMERA_MAX_AGE_SEC) return "fault";
-  return hz < CAMERA_WARN_HZ ? "warn" : "healthy";
+export function cameraHealth(hz: number, age: number, status: TopSafetyBarProps["cameraStatus"]): TopicHealthStatus["status"] {
+  if (status === "fault" || !Number.isFinite(hz) || !Number.isFinite(age)
+    || hz < CAMERA_MIN_HZ || age > CAMERA_MAX_AGE_SEC) return "fault";
+  return status === "warn" || hz < CAMERA_WARN_HZ ? "warn" : "healthy";
 }
 
 function reading(value: number, decimals = 0) {
@@ -38,7 +40,7 @@ function reading(value: number, decimals = 0) {
 }
 
 export function TopSafetyBar({
-  safetyState, cameraHz, cameraAgeSec, memAvailableMib, diskFreeMib, isController,
+  safetyState, cameraHz, cameraAgeSec, cameraStatus, memAvailableMib, diskFreeMib, isController,
   onEstop, onClearLatch, wsConnected = false, connected = false, wifiSsid, faultReason,
 }: TopSafetyBarProps) {
   useEffect(() => {
@@ -52,7 +54,7 @@ export function TopSafetyBar({
     return () => window.removeEventListener("keydown", handleKey, true);
   }, [onEstop]);
 
-  const camera = cameraHealth(cameraHz, cameraAgeSec);
+  const camera = cameraHealth(cameraHz, cameraAgeSec, cameraStatus);
   const memory = !Number.isFinite(memAvailableMib) || memAvailableMib < ROBOT_MEM_AVAILABLE_MIN_MB ? "fault" : "healthy";
   const disk = !Number.isFinite(diskFreeMib) || diskFreeMib < ROBOT_DISK_BLOCK_MB ? "fault"
     : diskFreeMib < ROBOT_DISK_WARN_MB ? "warn" : "healthy";
