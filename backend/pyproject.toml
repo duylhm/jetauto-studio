@@ -18,4 +18,4 @@ include = ["app*"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
-filterwarnings = ["ignore:DSA is deprecated:DeprecationWarning"]
+filterwarnings = ["ignore:DSA is deprecated:cryptography.utils.CryptographyDeprecationWarning", "ignore:Using .httpx. with .starlette.testclient. is deprecated"]

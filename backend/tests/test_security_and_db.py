@@ -144,4 +144,5 @@ async def test_ws_auth(tmp_path, origin, token, accepted):
     socket = WebSocket({"type": "websocket", "path": "/ws", "headers": headers,
                         "query_string": f"token={token}".encode()}, receive, send)
     assert await verify_ws_auth(socket, settings) is accepted
-    assert messages == ([] if accepted else [{"type": "websocket.close", "code": 1008, "reason": ""}])
+    code = 4403 if origin not in settings.allowed_origins else 4401
+    assert messages == ([] if accepted else [{"type": "websocket.close", "code": code, "reason": ""}])

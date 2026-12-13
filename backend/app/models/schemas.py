@@ -49,3 +49,105 @@ class PickFolderResponse(BaseModel):
     selected_path: str | None
     cancelled: bool
     free_mib: int | None = None
+
+
+class RobotConnectRequest(BaseModel):
+    host: str
+    username: str
+    port: int = 22
+    auth_mode: Literal['key', 'password'] = 'key'
+    key_path: str | None = None
+    password: str | None = Field(default=None, repr=False)
+    rosbridge_remote_port: int = 9090
+    video_port: int = 8080
+    profile_name: str | None = None
+
+
+class RobotResourceMetrics(BaseModel):
+    mem_available_mib: int
+    swap_free_mib: int
+    disk_free_mib: int
+    wifi_ssid: str | None = None
+
+
+class TopicHealthStatus(BaseModel):
+    topic: str
+    hz: float
+    age_sec: float
+    status: Literal['healthy', 'warn', 'fault']
+
+
+class RobotStatusResponse(BaseModel):
+    connected: bool
+    ssh_connected: bool
+    rosbridge_connected: bool
+    safety_state: SafetyState
+    config_revision: int
+    host: str | None = None
+    tunneled_rosbridge_port: int | None = None
+    video_stream_url: str | None = None
+    control_lease_owner: str | None = None
+    active_trial_id: str | None = None
+    resources: RobotResourceMetrics | None = None
+    camera_health: TopicHealthStatus | None = None
+
+
+class RestartRosRequest(BaseModel):
+    service_name: str = 'start_app_node.service'
+
+
+class RestartRosResponse(BaseModel):
+    restarted: bool
+    service_name: str
+    safety_state: SafetyState
+    message: str
+
+
+class EstopRequest(BaseModel):
+    reason: str = 'operator_button'
+    client_id: str | None = None
+
+
+class ClearLatchRequest(BaseModel):
+    client_id: str
+    keys_idle: bool
+    confirm_clear: bool
+
+
+class ArmManualRequest(BaseModel):
+    client_id: str
+
+
+class ArmManualResponse(BaseModel):
+    safety_state: SafetyState
+    control_lease_id: str
+    session_epoch: int
+    teleop_lease_ms: Literal[250]
+    max_v: float
+    max_w: float
+
+
+class DisarmRequest(BaseModel):
+    client_id: str | None = None
+    reason: str = 'operator_disarm'
+
+
+class SafetyStateResponse(BaseModel):
+    safety_state: SafetyState
+    session_epoch: int
+    config_revision: int
+    lease_owner: str | None = None
+    control_lease_id: str | None = None
+    active_trial_id: str | None = None
+    reason: str | None = None
+    ssh_fallback_used: bool = False
+
+
+class ControlLeasePayload(BaseModel):
+    client_id: str
+    role: Literal['controller', 'observer']
+    control_lease_id: str | None
+    lease_owner_client_id: str | None
+    session_epoch: int
+    safety_state: SafetyState
+    config_revision: int

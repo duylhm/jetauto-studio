@@ -1,0 +1,987 @@
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
+import pytest
+import websockets
+import yaml
+
+from app.config import StudioSettings
+from app.main import create_app
+from app.models.schemas import RobotResourceMetrics, SafetyState, TopicHealthStatus
+from app.services.robot_transport import AsyncSSHTransport, parse_meminfo_mib
+from app.services.rosbridge_client import RosbridgeClient
+from app.services.safety_coordinator import SafetyCoordinator
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+AUTH_HEADERS = {
+    "Authorization": "Bearer secret-tok",
+    "Origin": "http://localhost:5173",
+}
+
+
+def settings_for(tmp_path: Path) -> StudioSettings:
+    return StudioSettings(
+        session_token="secret-tok",
+        db_path=tmp_path / "studio.db",
+        lockfile_path=tmp_path / "studio.lock",
+        enable_instance_lock=False,
+    )
+
+
+class FakeTransport:
+    def __init__(self, connected: bool = True, metrics: RobotResourceMetrics | None = None):
+        self.is_connected = connected
+        self.host: str | None = "192.168.1.50" if connected else None
+        self.tunneled_port: int | None = 19090 if connected else None
+        self.metrics = metrics or RobotResourceMetrics(
+            mem_available_mib=1520,
+            swap_free_mib=3900,
+            disk_free_mib=6120,
+            wifi_ssid="PTN HTTT",
+        )
+        self.connect_calls: list[dict[str, Any]] = []
+        self.disconnect_calls = 0
+        self.tunnel_ports_requested: list[int] = []
+        self.supervisor_cmds: list[dict[str, Any]] = []
+        self.restarted_services: list[str] = []
+        self.zero_velocity_calls = 0
+
+    async def connect(
+        self,
+        host: str,
+        port: int = 22,
+        username: str = "jetauto",
+        auth_mode: str = "key",
+        key_path: str | None = None,
+        password: str | None = None,
+    ) -> None:
+        self.connect_calls.append(
+            {
+                "host": host,
+                "port": port,
+                "username": username,
+                "auth_mode": auth_mode,
+                "key_path": key_path,
+                "password": password,
+            }
+        )
+        self.is_connected = True
+        self.host = host
+
+    async def disconnect(self) -> None:
+        self.disconnect_calls += 1
+        self.is_connected = False
+        self.tunneled_port = None
+
+    async def open_local_tunnel(self, remote_port: int = 9090) -> int:
+        self.tunnel_ports_requested.append(remote_port)
+        self.tunneled_port = 29090
+        return 29090
+
+    async def run_supervisor_cmd(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self.supervisor_cmds.append(dict(payload))
+        return {"ok": True, "jobs": {}}
+
+    async def sftp_put_atomic(self, local_path: Path | str, remote_path: str) -> None:
+        return None
+
+    async def sftp_get_atomic(self, remote_path: str, local_path: Path | str) -> None:
+        return None
+
+    async def remote_sha256(self, remote_path: str) -> str:
+        return "0" * 64
+
+    async def probe_system_health(self) -> RobotResourceMetrics:
+        return self.metrics
+
+    async def restart_ros_service(self, service_name: str = "start_app_node.service") -> str:
+        self.restarted_services.append(service_name)
+        return f"Restarted {service_name}"
+
+    async def ssh_zero_velocity(self, reason: str = "estop") -> None:
+        self.zero_velocity_calls += 1
+
+
+class FakeRosbridge:
+    def __init__(self, connected: bool = True):
+        self.is_connected = connected
+        self.connected_url: str | None = None
+        self.teleop_Log: list[dict[str, Any]] = []
+        self.safety_cmds: list[dict[str, Any]] = []
+        self.competing_publishers: list[str] = []
+        self.latest_robot_safety_state: dict[str, Any] | None = None
+        self.camera_health_snapshot = TopicHealthStatus(
+            topic="/astra_cam/rgb/image_raw",
+            hz=25.0,
+            age_sec=0.04,
+            status="healthy",
+        )
+        self._safety_state_cb = None
+        self._runner_status_cb = None
+        self._telemetry_cb = None
+        self._disconnect_cb = None
+
+    def set_callbacks(
+        self,
+        on_safety_state=None,
+        on_runner_status=None,
+        on_telemetry=None,
+        on_disconnect=None,
+    ) -> None:
+        self._safety_state_cb = on_safety_state
+        self._runner_status_cb = on_runner_status
+        self._telemetry_cb = on_telemetry
+        self._disconnect_cb = on_disconnect
+
+    async def connect(self, url: str) -> None:
+        self.connected_url = url
+        self.is_connected = True
+
+    async def disconnect(self) -> None:
+        self.is_connected = False
+
+    async def publish_teleop(
+        self,
+        v: float,
+        w: float,
+        session_epoch: int,
+        seq: int,
+        lease_id: str,
+    ) -> None:
+        if not self.is_connected:
+            raise ConnectionError("Rosbridge not connected")
+        self.teleop_Log.append(
+            {
+                "v": v,
+                "w": w,
+                "session_epoch": session_epoch,
+                "seq": seq,
+                "lease_id": lease_id,
+            }
+        )
+
+    async def publish_safety_cmd(self, command: str, **fields: Any) -> None:
+        if not self.is_connected:
+            raise ConnectionError("Rosbridge not connected")
+        self.safety_cmds.append({"command": command, **fields})
+
+    async def query_cmd_vel_publishers(self) -> list[str]:
+        return list(self.competing_publishers)
+
+    def get_camera_health(self) -> TopicHealthStatus | None:
+        return self.camera_health_snapshot if self.is_connected else None
+
+
+def test_observer_disconnect_preserves_controller_while_controller_disconnect_disarms(tmp_path: Path):
+    transport = FakeTransport(connected=True)
+    rosbridge = FakeRosbridge(connected=True)
+    app = create_app(settings_for(tmp_path), transport=transport, rosbridge=rosbridge)
+    ws_headers = {"Origin": "http://localhost:5173", "Host": "127.0.0.1:8000"}
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        with client.websocket_connect(
+            "/ws?token=secret-tok&client_id=tab-ctrl",
+            headers=ws_headers,
+        ) as ws_ctrl:
+            welcome_ctrl = ws_ctrl.receive_json()
+            assert welcome_ctrl["type"] == "session.welcome"
+            assert welcome_ctrl["role"] == "controller"
+            assert welcome_ctrl["lease_owner_client_id"] == "tab-ctrl"
+            lease_id = welcome_ctrl["control_lease_id"]
+            assert lease_id
+            initial_state_evt = ws_ctrl.receive_json()
+            assert initial_state_evt["type"] == "safety.state"
+
+            arm_resp = client.post(
+                "/api/safety/arm-manual",
+                json={"client_id": "tab-ctrl"},
+                headers=AUTH_HEADERS,
+            )
+            assert arm_resp.status_code == 200
+            arm_data = arm_resp.json()
+            assert arm_data["safety_state"] == "ARMED_MANUAL"
+            assert arm_data["control_lease_id"] == lease_id
+            assert arm_data["teleop_lease_ms"] == 250
+
+            armed_evt = ws_ctrl.receive_json()
+            assert armed_evt["type"] == "safety.state"
+            assert armed_evt["safety_state"] == "ARMED_MANUAL"
+
+            safety_cmd_count_before_obs = len(rosbridge.safety_cmds)
+
+            # Observer connects and disconnects: controller MUST stay ARMED_MANUAL
+            with client.websocket_connect(
+                "/ws?token=secret-tok&client_id=tab-obs",
+                headers=ws_headers,
+            ) as ws_obs:
+                welcome_obs = ws_obs.receive_json()
+                assert welcome_obs["type"] == "session.welcome"
+                assert welcome_obs["role"] == "observer"
+                assert welcome_obs["lease_owner_client_id"] == "tab-ctrl"
+                assert ws_obs.receive_json()["type"] == "safety.state"
+
+            assert app.state.safety_coordinator.state == SafetyState.ARMED_MANUAL
+            assert app.state.safety_coordinator.lease_owner_client_id == "tab-ctrl"
+            assert len(rosbridge.safety_cmds) == safety_cmd_count_before_obs
+
+        # Active controller ws_ctrl closed: MUST immediately disarm and publish zero velocity
+        assert app.state.safety_coordinator.state == SafetyState.DISARMED
+        assert app.state.safety_coordinator.control_lease_id is None
+        assert rosbridge.teleop_Log[-1]["v"] == 0.0
+        assert rosbridge.teleop_Log[-1]["w"] == 0.0
+        assert rosbridge.safety_cmds[-1]["command"] == "DISARM"
+
+
+async def test_stale_epoch_non_increasing_seq_and_wrong_lease_teleop_rejected(tmp_path: Path):
+    transport = FakeTransport(connected=True)
+    rosbridge = FakeRosbridge(connected=True)
+    coord = SafetyCoordinator(settings=settings_for(tmp_path), transport=transport, rosbridge=rosbridge)
+
+    lease = coord.claim_control("tab-1")
+    assert lease.role == "controller"
+    assert lease.control_lease_id is not None
+
+    arm_res = await coord.arm_manual("tab-1")
+    epoch = arm_res.session_epoch
+    lease_id = arm_res.control_lease_id
+
+    # Valid packet seq=10
+    accepted = await coord.handle_teleop_cmd(
+        client_id="tab-1",
+        control_lease_id=lease_id,
+        session_epoch=epoch,
+        seq=10,
+        v=0.18,
+        w=-0.20,
+    )
+    assert accepted is True
+    assert len(rosbridge.teleop_Log) == 1
+    assert rosbridge.teleop_Log[-1]["seq"] == 10
+
+    # Duplicate seq=10 and out-of-order seq=9 MUST be rejected
+    assert not await coord.handle_teleop_cmd("tab-1", lease_id, epoch, 10, 0.15, 0.0)
+    assert not await coord.handle_teleop_cmd("tab-1", lease_id, epoch, 9, 0.15, 0.0)
+    assert len(rosbridge.teleop_Log) == 1
+
+    # Stale session_epoch MUST be rejected even with larger seq
+    assert not await coord.handle_teleop_cmd("tab-1", lease_id, epoch - 1, 20, 0.15, 0.0)
+    assert len(rosbridge.teleop_Log) == 1
+
+    # Wrong client_id or wrong control_lease_id MUST be rejected
+    assert not await coord.handle_teleop_cmd("tab-2", lease_id, epoch, 21, 0.15, 0.0)
+    assert not await coord.handle_teleop_cmd("tab-1", "lease-wrong", epoch, 22, 0.15, 0.0)
+    assert len(rosbridge.teleop_Log) == 1
+
+    # Next strictly increasing seq=11 is clamped to verified envelope and forwarded
+    assert await coord.handle_teleop_cmd("tab-1", lease_id, epoch, 11, 0.99, -0.99)
+    assert len(rosbridge.teleop_Log) == 2
+    assert rosbridge.teleop_Log[-1]["v"] == pytest.approx(0.22)
+    assert rosbridge.teleop_Log[-1]["w"] == pytest.approx(-0.55)
+
+
+async def test_reconnect_forces_disarmed_from_armed_but_preserves_latches(tmp_path: Path):
+    transport = FakeTransport(connected=True)
+    rosbridge = FakeRosbridge(connected=True)
+    coord = SafetyCoordinator(settings=settings_for(tmp_path), transport=transport, rosbridge=rosbridge)
+
+    coord.claim_control("tab-1")
+    await coord.arm_manual("tab-1")
+    assert coord.state == SafetyState.ARMED_MANUAL
+
+    await coord.on_reconnect()
+    assert coord.state == SafetyState.DISARMED
+    assert rosbridge.teleop_Log[-1]["v"] == 0.0
+    assert rosbridge.teleop_Log[-1]["w"] == 0.0
+
+    # Autonomous state also drops to DISARMED on reconnect
+    coord.set_autonomous_armed(trial_id="trial-01", generation_id=1)
+    assert coord.state == SafetyState.ARMED_AUTONOMOUS
+    await coord.on_reconnect()
+    assert coord.state == SafetyState.DISARMED
+    assert coord.active_trial_id is None
+
+    # ESTOP_LATCHED and FAULT_LOCKED reconciled from robot or local latch MUST be preserved
+    await coord.on_reconnect(robot_state={"state": "FAULT_LOCKED", "fault_reason": "camera stalled"})
+    assert coord.state == SafetyState.FAULT_LOCKED
+    assert coord.fault_reason == "camera stalled"
+
+    await coord.trigger_estop(reason="bench_estop")
+    await coord.on_reconnect(robot_state={"state": "DISARMED"})
+    assert coord.state == SafetyState.ESTOP_LATCHED
+
+    cleared = await coord.clear_latch(client_id="tab-1", keys_idle=True, confirm_clear=True)
+    assert cleared.safety_state == SafetyState.DISARMED
+
+
+async def test_restart_ros_returns_409_while_armed_and_200_when_disarmed_or_latched(tmp_path: Path):
+    transport = FakeTransport(connected=True)
+    rosbridge = FakeRosbridge(connected=True)
+    app = create_app(settings_for(tmp_path), transport=transport, rosbridge=rosbridge)
+    coord: SafetyCoordinator = app.state.safety_coordinator
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000") as client:
+        # 200 when DISARMED
+        ok_disarmed = await client.post("/api/robot/restart-ros", json={}, headers=AUTH_HEADERS)
+        assert ok_disarmed.status_code == 200
+        assert ok_disarmed.json()["restarted"] is True
+        assert ok_disarmed.json()["service_name"] == "start_app_node.service"
+
+        # 409 when ARMED_MANUAL
+        coord.claim_control("tab-1")
+        await coord.arm_manual("tab-1")
+        conflict_manual = await client.post("/api/robot/restart-ros", json={}, headers=AUTH_HEADERS)
+        assert conflict_manual.status_code == 409
+
+        # 409 when ARMED_AUTONOMOUS
+        await coord.disarm()
+        coord.set_autonomous_armed(trial_id="trial-99", generation_id=1)
+        conflict_auto = await client.post("/api/robot/restart-ros", json={}, headers=AUTH_HEADERS)
+        assert conflict_auto.status_code == 409
+
+        # 200 when ESTOP_LATCHED
+        await coord.trigger_estop(reason="operator_estop")
+        ok_estop = await client.post("/api/robot/restart-ros", headers=AUTH_HEADERS)
+        assert ok_estop.status_code == 200
+        assert ok_estop.json()["safety_state"] == "ESTOP_LATCHED"
+
+
+def test_check_gpu_admission_excludes_zram_swap_and_checks_disk(tmp_path: Path):
+    coord = SafetyCoordinator(
+        settings=settings_for(tmp_path),
+        transport=FakeTransport(),
+        rosbridge=FakeRosbridge(),
+    )
+
+    # Low MemAvailable (750 MiB < 900 MiB) MUST reject even when SwapFree is 3500 MiB
+    low_ram_high_swap = RobotResourceMetrics(
+        mem_available_mib=750,
+        swap_free_mib=3500,
+        disk_free_mib=6000,
+    )
+    with pytest.raises(HTTPException) as exc_ram:
+        coord.check_gpu_admission(low_ram_high_swap)
+    assert exc_ram.value.status_code == 409
+
+    # Low DiskFree (1500 MiB < 1536 MiB) MUST reject
+    low_disk = RobotResourceMetrics(
+        mem_available_mib=1400,
+        swap_free_mib=0,
+        disk_free_mib=1500,
+    )
+    with pytest.raises(HTTPException) as exc_disk:
+        coord.check_gpu_admission(low_disk)
+    assert exc_disk.value.status_code == 409
+
+    # Exact threshold boundary (900 MiB RAM, 1536 MiB disk, 0 swap) passes
+    admitted = RobotResourceMetrics(
+        mem_available_mib=900,
+        swap_free_mib=0,
+        disk_free_mib=1536,
+    )
+    coord.check_gpu_admission(admitted)
+
+
+async def test_estop_latches_forwards_to_rosbridge_and_falls_back_to_ssh(tmp_path: Path):
+    transport = FakeTransport(connected=True)
+    rosbridge = FakeRosbridge(connected=True)
+    app = create_app(settings_for(tmp_path), transport=transport, rosbridge=rosbridge)
+    coord: SafetyCoordinator = app.state.safety_coordinator
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000") as client:
+        coord.claim_control("tab-1")
+        await coord.arm_manual("tab-1")
+
+        # 1. Rosbridge connected -> E-STOP forwarded over rosbridge, no SSH fallback needed
+        r_estop = await client.post(
+            "/api/safety/estop",
+            json={"reason": "spacebar_shortcut", "client_id": "tab-1"},
+            headers=AUTH_HEADERS,
+        )
+        assert r_estop.status_code == 200
+        body = r_estop.json()
+        assert body["safety_state"] == "ESTOP_LATCHED"
+        assert body["ssh_fallback_used"] is False
+        assert any(c["command"] == "ESTOP" for c in rosbridge.safety_cmds)
+
+        # System health endpoint reflects synchronized ESTOP_LATCHED state
+        r_health = await client.get("/api/system/health")
+        assert r_health.json()["safety_state"] == "ESTOP_LATCHED"
+
+        # Clear latch rejects held keys or unconfirmed clear
+        r_held = await client.post(
+            "/api/safety/clear",
+            json={"client_id": "tab-1", "keys_idle": False, "confirm_clear": True},
+            headers=AUTH_HEADERS,
+        )
+        assert r_held.status_code == 409
+
+        r_clear = await client.post(
+            "/api/safety/clear",
+            json={"client_id": "tab-1", "keys_idle": True, "confirm_clear": True},
+            headers=AUTH_HEADERS,
+        )
+        assert r_clear.status_code == 200
+        assert r_clear.json()["safety_state"] == "DISARMED"
+
+        # 2. Rosbridge disconnected -> E-STOP triggers best-effort SSH fallback (stop_all + zero vel)
+        rosbridge.is_connected = False
+        r_fallback = await client.post(
+            "/api/safety/estop",
+            json={"reason": "rosbridge_lost_emergency"},
+            headers=AUTH_HEADERS,
+        )
+        assert r_fallback.status_code == 200
+        fb_body = r_fallback.json()
+        assert fb_body["safety_state"] == "ESTOP_LATCHED"
+        assert fb_body["ssh_fallback_used"] is True
+        assert {"action": "stop_all", "estop": True} in transport.supervisor_cmds
+        assert transport.zero_velocity_calls == 1
+
+
+async def test_arm_manual_competing_publishers_connect_status_and_disconnect(tmp_path: Path):
+    transport = FakeTransport(connected=False)
+    rosbridge = FakeRosbridge(connected=False)
+    app = create_app(settings_for(tmp_path), transport=transport, rosbridge=rosbridge)
+
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000") as client:
+            # Connect robot via SSH + local tunnel :9090
+            r_conn = await client.post(
+                "/api/robot/connect",
+                json={
+                    "host": "192.168.1.88",
+                    "username": "jetauto",
+                    "rosbridge_remote_port": 9090,
+                    "video_port": 8080,
+                    "profile_name": "lab-bench",
+                },
+                headers=AUTH_HEADERS,
+            )
+            assert r_conn.status_code == 200
+            status_json = r_conn.json()
+            assert status_json["connected"] is True
+            assert status_json["ssh_connected"] is True
+            assert status_json["rosbridge_connected"] is True
+            assert status_json["safety_state"] == "DISARMED"
+            assert status_json["tunneled_rosbridge_port"] == 29090
+            assert rosbridge.connected_url == "ws://127.0.0.1:29090"
+
+            # Arm without control lease -> 409
+            r_no_lease = await client.post(
+                "/api/safety/arm-manual",
+                json={"client_id": "tab-unclaimed"},
+                headers=AUTH_HEADERS,
+            )
+            assert r_no_lease.status_code == 409
+
+            # Claim lease, but competing cmd_vel publisher present -> 409 with offending_publishers
+            app.state.safety_coordinator.claim_control("tab-1")
+            rosbridge.competing_publishers = ["/hiwonder_app_node"]
+            r_competing = await client.post(
+                "/api/safety/arm-manual",
+                json={"client_id": "tab-1"},
+                headers=AUTH_HEADERS,
+            )
+            assert r_competing.status_code == 409
+            assert r_competing.json()["offending_publishers"] == ["/hiwonder_app_node"]
+            assert app.state.safety_coordinator.state == SafetyState.DISARMED
+
+            # Clear competing publisher -> arm succeeds, then disconnect disarms and closes tunnel
+            rosbridge.competing_publishers = ["/JETAUTO_SAFETY_GATE"]
+            r_armed = await client.post(
+                "/api/safety/arm-manual",
+                json={"client_id": "tab-1"},
+                headers=AUTH_HEADERS,
+            )
+            assert r_armed.status_code == 200
+            assert r_armed.json()["safety_state"] == "ARMED_MANUAL"
+
+            r_status = await client.get("/api/robot/status", headers=AUTH_HEADERS)
+            assert r_status.status_code == 200
+            assert r_status.json()["resources"]["mem_available_mib"] == 1520
+            assert r_status.json()["camera_health"]["status"] == "healthy"
+
+            r_disc = await client.post("/api/robot/disconnect", headers=AUTH_HEADERS)
+            assert r_disc.status_code == 200
+            assert r_disc.json()["connected"] is False
+            assert r_disc.json()["safety_state"] == "DISARMED"
+
+
+def test_observer_ws_can_trigger_estop_and_manual_override_handover(tmp_path: Path):
+    transport = FakeTransport(connected=True)
+    rosbridge = FakeRosbridge(connected=True)
+    app = create_app(settings_for(tmp_path), transport=transport, rosbridge=rosbridge)
+    ws_headers = {"Origin": "http://localhost:5173", "Host": "127.0.0.1:8000"}
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        with client.websocket_connect("/ws?token=secret-tok&client_id=tab-1", headers=ws_headers) as ws1:
+            welcome1 = ws1.receive_json()
+            lease_id = welcome1["control_lease_id"]
+            ws1.receive_json()  # initial safety.state
+
+            # Simulate autonomous trial running, then safe manual_override handover
+            app.state.safety_coordinator.set_autonomous_armed(trial_id="trial-7", generation_id=2)
+            ws1.send_json(
+                {
+                    "type": "safety.manual_override",
+                    "client_id": "tab-1",
+                    "control_lease_id": lease_id,
+                }
+            )
+            override_evt = ws1.receive_json()
+            assert override_evt["type"] == "safety.state"
+            assert override_evt["safety_state"] == "ARMED_MANUAL"
+            assert override_evt["active_trial_id"] is None
+
+            # Observer tab connects and triggers global E-STOP over WS
+            with client.websocket_connect("/ws?token=secret-tok&client_id=tab-2", headers=ws_headers) as ws2:
+                assert ws2.receive_json()["role"] == "observer"
+                ws2.receive_json()  # initial safety.state
+                ws2.send_json({"type": "safety.estop", "client_id": "tab-2", "reason": "observer_spacebar"})
+                estop_evt = ws2.receive_json()
+                assert estop_evt["type"] == "safety.state"
+                assert estop_evt["safety_state"] == "ESTOP_LATCHED"
+
+
+async def test_asyncssh_transport_tunnel_stdin_supervisor_and_meminfo(tmp_path: Path):
+    sample_meminfo = (
+        "MemTotal:        4059100 kB\n"
+        "MemFree:          210000 kB\n"
+        "MemAvailable:     768000 kB\n"
+        "SwapTotal:       4059092 kB\n"
+        "SwapFree:        3584000 kB\n"
+    )
+    mem_mib, swap_mib = parse_meminfo_mib(sample_meminfo)
+    assert mem_mib == 750
+    assert swap_mib == 3500
+
+    ran_commands: list[tuple[str, str | None]] = []
+    forwarded: list[tuple[str, int, str, int]] = []
+    sftp_ops: list[tuple[str, Any]] = []
+
+    class DummyListener:
+        def __init__(self):
+            self.closed = False
+
+        def get_port(self) -> int:
+            return 49152
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    class DummyRunResult:
+        def __init__(self, stdout: str, exit_status: int = 0, stderr: str = ""):
+            self.stdout = stdout
+            self.exit_status = exit_status
+            self.stderr = stderr
+
+    class DummySFTP:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def put(self, local_file: str, remote_file: str) -> None:
+            sftp_ops.append(("put", (local_file, remote_file)))
+
+        async def posix_rename(self, oldpath: str, newpath: str) -> None:
+            sftp_ops.append(("posix_rename", (oldpath, newpath)))
+
+        async def get(self, remote_file: str, local_file: str) -> None:
+            sftp_ops.append(("get", (remote_file, local_file)))
+            Path(local_file).write_bytes(b"bag-bytes")
+
+    class DummySSHConn:
+        def __init__(self):
+            self.closed = False
+
+        async def forward_local_port(
+            self,
+            listen_host: str,
+            listen_port: int,
+            dest_host: str,
+            dest_port: int,
+        ) -> DummyListener:
+            forwarded.append((listen_host, listen_port, dest_host, dest_port))
+            return DummyListener()
+
+        async def run(self, command: str, input: str | None = None, check: bool = False) -> DummyRunResult:
+            ran_commands.append((command, input))
+            if "job_supervisor.py" in command:
+                return DummyRunResult(json.dumps({"ok": True, "job": {"job_id": "rec-1"}}))
+            return DummyRunResult(
+                json.dumps(
+                    {
+                        "mem_available_mib": 1024,
+                        "swap_free_mib": 2048,
+                        "disk_free_mib": 5000,
+                        "wifi_ssid": "LabWiFi",
+                    }
+                )
+            )
+
+        def start_sftp_client(self) -> DummySFTP:
+            return DummySFTP()
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def fake_connect(**kwargs: Any) -> DummySSHConn:
+        return DummySSHConn()
+
+    transport = AsyncSSHTransport(connect_fn=fake_connect)
+    await transport.connect(host="192.168.1.50", username="jetauto")
+    local_port = await transport.open_local_tunnel(remote_port=9090)
+    assert local_port == 49152
+    assert forwarded == [("127.0.0.1", 0, "127.0.0.1", 9090)]
+
+    dangerous_payload = {
+        "action": "start_job",
+        "job_id": "rec-1",
+        "argv": ["/usr/bin/python3", "runner.py", "--goal", "my goal; rm -rf /"],
+    }
+    resp = await transport.run_supervisor_cmd(dangerous_payload)
+    assert resp["ok"] is True
+    cmd_str, stdin_str = ran_commands[0]
+    assert cmd_str == "/usr/bin/python3 /home/jetauto/jetauto_studio_agent/job_supervisor.py"
+    assert json.loads(stdin_str or "") == dangerous_payload
+
+    local_weight = tmp_path / "model.pth"
+    local_weight.write_bytes(b"weights")
+    await transport.sftp_put_atomic(local_weight, "/home/jetauto/models/custom.pth")
+    assert sftp_ops[0] == ("put", (str(local_weight), "/home/jetauto/models/custom.pth.part"))
+    assert sftp_ops[1] == (
+        "posix_rename",
+        ("/home/jetauto/models/custom.pth.part", "/home/jetauto/models/custom.pth"),
+    )
+
+    dest_bag = tmp_path / "pulled" / "run01.bag"
+    await transport.sftp_get_atomic("/home/jetauto/bags/run01.bag", dest_bag)
+    assert dest_bag.read_bytes() == b"bag-bytes"
+    assert not Path(f"{dest_bag}.part").exists()
+
+    await transport.disconnect()
+    assert transport.is_connected is False
+
+
+async def test_rosbridge_client_loopback_protocol_and_camera_freshness():
+    received_by_server: list[dict[str, Any]] = []
+    safety_states_seen: list[dict[str, Any]] = []
+    disconnected_event = asyncio.Event()
+    server_ready_messages = asyncio.Event()
+
+    async def handler(ws):
+        try:
+            async for raw in ws:
+                pkt = json.loads(raw)
+                received_by_server.append(pkt)
+                if len(received_by_server) >= 8:
+                    server_ready_messages.set()
+                if pkt.get("op") == "publish" and pkt.get("topic") == "/jetauto_studio/safety_cmd":
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "op": "publish",
+                                "topic": "/jetauto_studio/safety_state",
+                                "msg": {
+                                    "data": json.dumps(
+                                        {
+                                            "state": "DISARMED",
+                                            "session_epoch": 1,
+                                            "config_revision": 1,
+                                        }
+                                    )
+                                },
+                            }
+                        )
+                    )
+                    # Stream 12 fresh camera header frames over ~0.5s (~22 Hz)
+                    for idx in range(12):
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "op": "publish",
+                                    "topic": "/astra_cam/rgb/image_raw",
+                                    "msg": {
+                                        "header": {
+                                            "stamp": {"secs": 100, "nsecs": (idx + 1) * 40_000_000}
+                                        }
+                                    },
+                                }
+                            )
+                        )
+        except websockets.ConnectionClosed:
+            return
+
+    clock_now = [100.0]
+
+    def fake_clock() -> float:
+        return clock_now[0]
+
+    client = RosbridgeClient(clock_fn=fake_clock)
+    client.set_callbacks(
+        on_safety_state=safety_states_seen.append,
+        on_disconnect=lambda: disconnected_event.set(),
+    )
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        await client.connect(f"ws://127.0.0.1:{port}")
+        await asyncio.wait_for(server_ready_messages.wait(), timeout=2.0)
+
+        subscribed_topics = {
+            m["topic"] for m in received_by_server if m.get("op") == "subscribe"
+        }
+        assert {
+            "/jetauto_studio/safety_state",
+            "/odom",
+            "/scan",
+            "/waypoint",
+            "/astra_cam/rgb/image_raw",
+        } <= subscribed_topics
+
+        await client.publish_safety_cmd("DISARM", reason="test")
+        await client.publish_teleop(v=0.1, w=0.2, session_epoch=1, seq=1, lease_id="lease-1")
+
+        for _ in range(30):
+            if safety_states_seen and client.frame_count >= 12:
+                break
+            clock_now[0] += 0.04
+            await asyncio.sleep(0.01)
+
+        cam = client.get_camera_health()
+        assert cam is not None
+        assert cam.status == "healthy"
+        assert cam.hz >= 10.0
+
+        # Advance monotonic clock past 1.0s without new frames -> camera_health turns "fault"
+        clock_now[0] += 1.5
+        stale_cam = client.get_camera_health()
+        assert stale_cam is not None
+        assert stale_cam.status == "fault"
+
+    await asyncio.wait_for(disconnected_event.wait(), timeout=2.0)
+    assert client.is_connected is False
+
+
+def test_task5_openapi_parity_with_frozen_contract(tmp_path: Path):
+    contract = yaml.safe_load((REPO_ROOT / "contracts" / "openapi.yaml").read_text("utf-8"))
+    live = create_app(settings_for(tmp_path)).openapi()
+
+    assert "/ws" not in live["paths"]
+
+    task5_routes = [
+        ("/api/robot/connect", "post", "connectRobot", ("200", "401", "403", "502")),
+        ("/api/robot/disconnect", "post", "disconnectRobot", ("200", "401", "403")),
+        ("/api/robot/status", "get", "getRobotStatus", ("200", "401")),
+        ("/api/robot/restart-ros", "post", "restartRosService", ("200", "401", "403", "409")),
+        ("/api/safety/estop", "post", "triggerEstop", ("200", "401", "403")),
+        ("/api/safety/clear", "post", "clearSafetyLatch", ("200", "401", "403", "409")),
+        ("/api/safety/arm-manual", "post", "armManualTeleop", ("200", "401", "403", "409")),
+        ("/api/safety/disarm", "post", "disarmSafety", ("200", "401", "403")),
+    ]
+    for path, method, op_id, expected_statuses in task5_routes:
+        assert path in live["paths"], f"Missing {path}"
+        route_spec = live["paths"][path][method]
+        assert route_spec["operationId"] == op_id
+        for code in expected_statuses:
+            assert code in route_spec["responses"], f"Missing {code} on {method.upper()} {path}"
+
+    for schema_name in (
+        "RobotConnectRequest",
+        "RobotResourceMetrics",
+        "TopicHealthStatus",
+        "RobotStatusResponse",
+        "RestartRosRequest",
+        "RestartRosResponse",
+        "EstopRequest",
+        "ClearLatchRequest",
+        "ArmManualRequest",
+        "ArmManualResponse",
+        "DisarmRequest",
+        "SafetyStateResponse",
+    ):
+        frozen_req = set(contract["components"]["schemas"][schema_name].get("required", []))
+        live_req = set(live["components"]["schemas"][schema_name].get("required", []))
+        assert live_req == frozen_req, f"Required mismatch on {schema_name}: {live_req} != {frozen_req}"
+
+
+async def test_disarm_during_arm_publish_cannot_restore_manual_motion(tmp_path):
+    ros = FakeRosbridge()
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), ros)
+    coord.claim_control('controller')
+    original = ros.publish_safety_cmd
+
+    async def interrupted(command, **fields):
+        await original(command, **fields)
+        if command == 'ARM_MANUAL':
+            await coord.disarm(reason='concurrent_disconnect')
+
+    ros.publish_safety_cmd = interrupted
+    with pytest.raises(HTTPException):
+        await coord.arm_manual('controller')
+    assert coord.state == SafetyState.DISARMED
+
+
+async def test_repeated_robot_estop_snapshot_invalidates_inflight_clear(tmp_path):
+    ros = FakeRosbridge()
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), ros)
+    await coord.trigger_estop()
+    original = ros.publish_safety_cmd
+
+    async def interrupted(command, **fields):
+        await original(command, **fields)
+        if command == 'CLEAR_LATCH':
+            await coord.on_robot_state({'state': 'ESTOP_LATCHED', 'session_epoch': coord.session_epoch})
+
+    ros.publish_safety_cmd = interrupted
+    with pytest.raises(HTTPException):
+        await coord.clear_latch('controller', True, True)
+    assert coord.state == SafetyState.ESTOP_LATCHED
+
+
+async def test_rosbridge_initial_state_and_command_ack_are_authoritative():
+    async def handler(ws):
+        async for raw in ws:
+            packet = json.loads(raw)
+            if packet.get('op') == 'subscribe' and packet.get('topic') == '/jetauto_studio/safety_state':
+                await ws.send(json.dumps({'op': 'publish', 'topic': '/jetauto_studio/safety_state',
+                    'msg': {'data': json.dumps({'state': 'FAULT_LOCKED', 'session_epoch': 9, 'fault_reason': 'camera stalled'})}}))
+            if packet.get('op') == 'publish' and packet.get('topic') == '/jetauto_studio/safety_cmd':
+                await ws.send(json.dumps({'op': 'publish', 'topic': '/jetauto_studio/safety_state',
+                    'msg': {'data': json.dumps({'state': 'DISARMED', 'session_epoch': 9})}}))
+
+    async with websockets.serve(handler, '127.0.0.1', 0) as server:
+        client = RosbridgeClient()
+        try:
+            await client.connect(f'ws://127.0.0.1:{server.sockets[0].getsockname()[1]}')
+            initial = await client.wait_for_safety_state()
+            assert initial['state'] == 'FAULT_LOCKED'
+            ack = await client.command_and_wait('CLEAR_LATCH', expected_state='DISARMED', keys_idle=True, fault_resolved=True)
+            assert ack['state'] == 'DISARMED'
+        finally:
+            await client.disconnect()
+
+
+async def test_health_event_has_contract_envelope(tmp_path):
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), FakeRosbridge())
+    events = []
+
+    async def capture(packet):
+        events.append(packet)
+
+    coord.broadcast = capture
+    await coord.broadcast_health()
+    assert events[0]['type'] == 'robot.health'
+    assert events[0]['disk_status'] == 'ok'
+    assert events[0]['mem_available_mib'] == 1520
+    assert events[0]['camera_status'] == 'healthy'
+
+
+async def test_estop_reaches_robot_before_browser_broadcast(tmp_path):
+    ros = FakeRosbridge()
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), ros)
+    checked = []
+
+    async def stalled_browser(event):
+        if event.get('safety_state') == 'ESTOP_LATCHED':
+            assert any(cmd['command'] == 'ESTOP' for cmd in ros.safety_cmds)
+            checked.append(True)
+
+    coord.broadcast = stalled_browser
+    await coord.trigger_estop()
+    assert checked
+
+
+async def test_estop_does_not_hide_unresolved_camera_fault(tmp_path):
+    ros = FakeRosbridge()
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), ros)
+    await coord.on_reconnect({'state': 'FAULT_LOCKED', 'fault_reason': 'camera stalled'})
+    await coord.trigger_estop()
+    ros.camera_health_snapshot = TopicHealthStatus(topic='/astra_cam/rgb/image_raw', hz=0.0, age_sec=2, status='fault')
+    with pytest.raises(HTTPException):
+        await coord.clear_latch('controller', True, True)
+    assert coord.state == SafetyState.ESTOP_LATCHED
+
+
+async def test_ssh_loss_disarms_even_if_rosbridge_object_is_still_connected(tmp_path):
+    transport, ros = FakeTransport(), FakeRosbridge()
+    coord = SafetyCoordinator(settings_for(tmp_path), transport, ros)
+    coord.claim_control('controller')
+    await coord.arm_manual('controller')
+    transport.is_connected = False
+    await coord.broadcast_health()
+    assert coord.state == SafetyState.DISARMED
+    assert ros.teleop_Log[-1]['v'] == 0.0
+
+
+async def test_task5_websocket_handshake_rejects_before_leasing(tmp_path):
+    from starlette.websockets import WebSocketDisconnect
+    app = create_app(settings_for(tmp_path), transport=FakeTransport(), rosbridge=FakeRosbridge())
+    with TestClient(app) as client:
+        for headers, token, code in [
+            ({'Host': '127.0.0.1:8000'}, 'secret-tok', 4403),
+            ({'Host': '127.0.0.1:8000', 'Origin': 'http://localhost:5173'}, 'wrong', 4401),
+        ]:
+            with pytest.raises(WebSocketDisconnect) as rejected:
+                with client.websocket_connect(f'/ws?token={token}&client_id=attacker', headers=headers):
+                    pass
+            assert rejected.value.code == code
+            assert app.state.safety_coordinator.control_lease_id is None
+
+
+async def test_robot_runner_and_waypoint_payloads_are_normalized_for_browser(tmp_path):
+    ros = RosbridgeClient(clock_fn=lambda: 5.0)
+    packets = []
+    ros.set_callbacks(on_telemetry=packets.append)
+    await ros._radar('/waypoint', {'data': json.dumps({
+        'dx': .165, 'dy': .022, 'hx': .99, 'hy': .14,
+        'trial_id': 'trial-1', 'generation_id': 2,
+        'obs_stamp': 100.25, 'obs_arrival_mono': 90.0, 'expiry_mono': 91.0})})
+    assert packets[0]['waypoint'] == {
+        'dx': .165, 'dy': .022, 'hx': .99, 'hy': .14,
+        'trial_id': 'trial-1', 'generation_id': 2, 'stamp_ms': 100250, 'expiry_ms': 101250}
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), FakeRosbridge())
+    events = []
+
+    async def collect(event):
+        events.append(event)
+
+    coord.broadcast = collect
+    await coord.on_runner_status({'state': 'READY', 'trial_id': 'trial-1', 'generation_id': 2, 'reason': 'fresh inference'})
+    assert events[0]['runner_state'] == 'READY'
+    assert events[0]['message'] == 'fresh inference'
+    assert 'state' not in events[0]
+    assert 'stamp_ms' in events[0]
+
+
+async def test_ssh_emergency_sources_ros_environment_and_keeps_reason_on_stdin():
+    commands = []
+
+    class Conn:
+        async def run(self, command, input=None, check=False):
+            commands.append((command, input))
+            class Result:
+                stdout = ''
+            return Result()
+
+    transport = AsyncSSHTransport()
+    transport._conn = Conn()
+    await transport.ssh_zero_velocity(reason='space; $(danger)')
+    command, payload = commands[0]
+    assert '/opt/ros/melodic/setup.bash' in command
+    assert 'space; $(danger)' not in command
+    assert json.loads(payload)['reason'] == 'space; $(danger)'

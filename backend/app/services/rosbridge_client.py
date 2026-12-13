@@ -1,0 +1,226 @@
+"""ROS bridge JSON wire client with conservative camera freshness tracking."""
+import asyncio
+from collections import deque
+import inspect
+import json
+import math
+import time
+import uuid
+import websockets
+from app.models.schemas import TopicHealthStatus
+
+CAMERA = '/astra_cam/rgb/image_raw'
+PREFIX = '/jetauto_studio/'
+
+
+class RosbridgeClient:
+    def __init__(self, clock_fn=time.monotonic):
+        self._clock = clock_fn
+        self._ws = None
+        self._reader = None
+        self.is_connected = False
+        self.latest_robot_safety_state = None
+        self._callbacks = {}
+        self._pending = {}
+        self._arrivals = deque(maxlen=100)
+        self._stamps = deque(maxlen=100)
+        self._last_fresh = None
+        self._last_stamp = None
+        self._stagnant = False
+        self.frame_count = 0
+        self._telemetry = {'odom': None, 'scan': None, 'waypoint': None,
+                           'extrinsics': {'dx': 0.0, 'dy': 0.0, 'yaw_offset_rad': 0.0}}
+        self._last_radar = float('-inf')
+        self._state_version = 0
+        self._state_changed = asyncio.Event()
+        self._command_lock = asyncio.Lock()
+
+    def set_callbacks(self, on_safety_state=None, on_runner_status=None, on_telemetry=None, on_disconnect=None):
+        self._callbacks = dict(safety_state=on_safety_state, runner_status=on_runner_status,
+                               telemetry=on_telemetry, disconnect=on_disconnect)
+
+    async def _emit(self, name, *args):
+        callback = self._callbacks.get(name)
+        if callback:
+            result = callback(*args)
+            if inspect.isawaitable(result):
+                await result
+
+    async def _send(self, packet):
+        if not self.is_connected:
+            raise ConnectionError('Rosbridge disconnected')
+        await self._ws.send(json.dumps(packet, allow_nan=False))
+
+    async def connect(self, url):
+        await self.disconnect()
+        self._arrivals.clear()
+        self._stamps.clear()
+        self._last_stamp = self._last_fresh = None
+        self._stagnant = False
+        self.latest_robot_safety_state = None
+        self.frame_count = 0
+        self._ws = await websockets.connect(url, open_timeout=5, max_size=16 * 1024 * 1024)
+        self.is_connected = True
+        self._reader = asyncio.create_task(self._receive())
+        try:
+            for topic in (PREFIX + 'safety_state', '/odom', '/scan', '/waypoint', CAMERA, PREFIX + 'runner_status'):
+                await self._send({'op': 'subscribe', 'topic': topic, 'queue_length': 1,
+                                  'throttle_rate': 100 if topic in ('/odom', '/scan', '/waypoint') else 0})
+            for topic in (PREFIX + 'cmd_vel_teleop', PREFIX + 'safety_cmd'):
+                await self._send({'op': 'advertise', 'topic': topic, 'type': 'std_msgs/String'})
+        except Exception:
+            await self.disconnect()
+            raise
+
+    async def disconnect(self):
+        self.is_connected = False
+        reader, self._reader = self._reader, None
+        if reader and reader is not asyncio.current_task():
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+        if self._ws:
+            await self._ws.close()
+            self._ws = None
+        for future in self._pending.values():
+            if not future.done():
+                future.set_exception(ConnectionError('Rosbridge disconnected'))
+        self._pending.clear()
+
+    async def publish_teleop(self, v, w, session_epoch, seq, lease_id):
+        await self._publish(PREFIX + 'cmd_vel_teleop', dict(v=v, w=w, session_epoch=session_epoch, seq=seq, lease_id=lease_id))
+
+    async def publish_safety_cmd(self, command, **fields):
+        await self._publish(PREFIX + 'safety_cmd', dict(command=command, **fields))
+
+    async def _publish(self, topic, data):
+        await self._send({'op': 'publish', 'topic': topic, 'msg': {'data': json.dumps(data, allow_nan=False)}})
+
+    async def query_cmd_vel_publishers(self):
+        request_id = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        try:
+            await self._send({'op': 'call_service', 'service': '/rosapi/publishers', 'id': request_id,
+                              'args': {'topic': '/jetauto_controller/cmd_vel'}})
+            packet = await asyncio.wait_for(future, 2)
+            if not packet.get('result', True) or not isinstance(packet.get('values', {}).get('publishers'), list):
+                raise ConnectionError('Publisher audit unavailable')
+            return packet['values']['publishers']
+        finally:
+            self._pending.pop(request_id, None)
+
+    async def wait_for_safety_state(self, timeout=2.0):
+        async def wait():
+            while self.latest_robot_safety_state is None:
+                self._state_changed.clear()
+                if not self.is_connected:
+                    raise ConnectionError('Rosbridge disconnected')
+                await self._state_changed.wait()
+            return self.latest_robot_safety_state
+        return await asyncio.wait_for(wait(), timeout)
+
+    async def command_and_wait(self, command, expected_state, timeout=2.0, **fields):
+        async with self._command_lock:
+            version = self._state_version
+            await self.publish_safety_cmd(command, **fields)
+
+            async def wait():
+                while True:
+                    data = self.latest_robot_safety_state
+                    if self._state_version > version and data:
+                        if (data.get('state') == expected_state
+                            and ('session_epoch' not in fields or data.get('session_epoch') == fields['session_epoch'])):
+                            return data
+                        if data.get('state') in ('ESTOP_LATCHED', 'FAULT_LOCKED'):
+                            raise RuntimeError('Robot rejected safety transition')
+                    self._state_changed.clear()
+                    if not self.is_connected:
+                        raise ConnectionError('Rosbridge disconnected')
+                    await self._state_changed.wait()
+            return await asyncio.wait_for(wait(), timeout)
+
+    def get_camera_health(self):
+        if self._last_fresh is None:
+            return TopicHealthStatus(topic=CAMERA, hz=0.0, age_sec=1e9, status='fault')
+        age = max(0.0, self._clock() - self._last_fresh)
+        # Rate uses advancing camera stamps; repeated stamps never refresh health.
+        hz = (len(self._stamps) - 1) / (self._stamps[-1] - self._stamps[0]) if len(self._stamps) > 1 else 0.0
+        if age > 1 or self._stagnant or not self.is_connected:
+            status = 'fault'
+        else:
+            status = 'healthy' if hz >= 10 else 'warn' if hz >= 5 else 'fault'
+        return TopicHealthStatus(topic=CAMERA, hz=hz if age <= 1 else 0.0, age_sec=age, status=status)
+
+    @staticmethod
+    def _stamp(msg):
+        stamp = msg.get('header', {}).get('stamp', {})
+        return stamp.get('secs', 0) + stamp.get('nsecs', 0) / 1e9
+
+    async def _receive(self):
+        try:
+            async for raw in self._ws:
+                try:
+                    packet = json.loads(raw)
+                    if not isinstance(packet, dict):
+                        continue
+                    if packet.get('op') == 'service_response':
+                        future = self._pending.get(packet.get('id'))
+                        if future and not future.done():
+                            future.set_result(packet)
+                        continue
+                    topic, msg = packet.get('topic'), packet.get('msg', {})
+                    if topic == CAMERA:
+                        stamp = self._stamp(msg)
+                        self.frame_count += 1
+                        if stamp <= 0 or (self._last_stamp is not None and stamp <= self._last_stamp):
+                            self._stagnant = True
+                        else:
+                            self._stagnant = False
+                            self._last_stamp = stamp
+                            self._last_fresh = self._clock()
+                            self._arrivals.append(self._clock())
+                            self._stamps.append(stamp)
+                    elif topic in (PREFIX + 'safety_state', PREFIX + 'runner_status'):
+                        data = json.loads(msg['data'])
+                        if topic.endswith('safety_state'):
+                            self.latest_robot_safety_state = data
+                            self._state_version += 1
+                            self._state_changed.set()
+                            await self._emit('safety_state', data)
+                        else:
+                            await self._emit('runner_status', data)
+                    elif topic in ('/odom', '/scan', '/waypoint'):
+                        await self._radar(topic, msg)
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+        except (websockets.ConnectionClosed, OSError):
+            pass
+        finally:
+            self.is_connected = False
+            self._state_changed.set()
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(ConnectionError('Rosbridge disconnected'))
+            await self._emit('disconnect')
+
+    async def _radar(self, topic, msg):
+        if topic == '/odom':
+            pose, twist = msg['pose']['pose'], msg['twist']['twist']
+            q = pose['orientation']
+            self._telemetry['odom'] = dict(x=pose['position']['x'], y=pose['position']['y'],
+                yaw_rad=math.atan2(2*(q['w']*q['z']+q['x']*q['y']), 1-2*(q['y']**2+q['z']**2)),
+                vx=twist['linear']['x'], wz=twist['angular']['z'], stamp_sec=self._stamp(msg))
+        elif topic == '/scan':
+            self._telemetry['scan'] = {k: msg[k] for k in ('angle_min', 'angle_max', 'angle_increment', 'range_min', 'range_max')}
+            self._telemetry['scan'].update(frame_id=msg['header'].get('frame_id', ''), stamp_sec=self._stamp(msg),
+                ranges=[r if isinstance(r, (int, float)) and math.isfinite(r) and 0 < r and msg['range_min'] <= r <= msg['range_max'] else None for r in msg['ranges']])
+        else:
+            data = json.loads(msg['data']) if 'data' in msg else msg
+            stamp_ms = data.get('stamp_ms', int(data.get('obs_stamp', 0) * 1000))
+            self._telemetry['waypoint'] = {key: data[key] for key in ('dx', 'dy', 'hx', 'hy', 'trial_id', 'generation_id')}
+            # obs_stamp is ROS wall time; robot expiry_mono is not comparable to PC monotonic time.
+            self._telemetry['waypoint'].update(stamp_ms=stamp_ms, expiry_ms=data.get('expiry_ms', stamp_ms + 1000))
+        now = self._clock()
+        if now - self._last_radar >= .1:
+            self._last_radar = now
+            await self._emit('telemetry', {'type': 'telemetry.radar', **self._telemetry})

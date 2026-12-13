@@ -34,9 +34,11 @@ def _trusted(headers: Headers, settings: StudioSettings, require_origin: bool = 
 
 
 async def verify_ws_auth(websocket: WebSocket, settings: StudioSettings) -> bool:
-    if (not _trusted(websocket.headers, settings, require_origin=True)
-            or not _token_matches(_bearer(websocket.headers) or websocket.query_params.get("token"), settings)):
-        await websocket.close(code=1008)
+    if not _trusted(websocket.headers, settings, require_origin=True):
+        await websocket.close(code=4403)
+        return False
+    if not _token_matches(_bearer(websocket.headers) or websocket.query_params.get("token"), settings):
+        await websocket.close(code=4401)
         return False
     return True
 
