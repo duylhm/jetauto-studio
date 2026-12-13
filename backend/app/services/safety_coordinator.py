@@ -8,7 +8,7 @@ import uuid
 from fastapi import HTTPException
 from app.models.schemas import (SafetyState, SafetyStateResponse, ArmManualResponse,
                                 ControlLeasePayload, RobotStatusResponse)
-from app.services.rosbridge_client import robot_stamp
+from app.services.rosbridge_client import MAX_CLOCK_SKEW_SEC, robot_stamp
 
 LATCHES = (SafetyState.ESTOP_LATCHED, SafetyState.FAULT_LOCKED)
 ARMED = (SafetyState.ARMED_MANUAL, SafetyState.ARMED_AUTONOMOUS)
@@ -31,6 +31,12 @@ class SafetyCoordinator:
         self._gate_robot_ts = 0.0
         self._last_arm_robot_ts = None
         self._arm_generation = None
+        self._arm_epoch = None
+        self._autonomous_arm_wall = None
+        self._confirmed_arm = None
+        self._highest_generation_id = 0
+        self._disarm_wall = None
+        self._early_disarm = None
         self._disarm_ack = None
         self._disarm_published = False
         self.disarm_confirmed = True  # No outstanding DISARM request at startup.
@@ -152,32 +158,58 @@ class SafetyCoordinator:
     def _begin_disarm(self):
         self.disarm_confirmed = False
         self._disarm_published = False
-        self._disarm_ack = asyncio.Event()
+        self._disarm_wall = None
+        self._early_disarm = None
+        self._disarm_ack = object()
         return self._disarm_ack
 
     async def _publish_disarm(self, ack, reason):
-        previous = self._last_gate_report
+        wall = getattr(self.rosbridge, '_wall_clock', time.time)()
         await self.rosbridge.publish_safety_cmd('DISARM', reason=reason)
         if self._disarm_ack is ack and self.rosbridge.is_connected:
+            self._disarm_wall = wall
             self._disarm_published = True
-            # After an arm, exclude even a newer report received during send.
-            # A delayed stop from an earlier trial may reuse the generation.
-            if (self._last_arm_robot_ts is None and self._last_gate_report is not previous
-                    and self.robot_reported_state == SafetyState.DISARMED):
-                self._confirm_disarm(self._last_gate_report)
+            if self._early_disarm is not None:
+                self._record_robot_state(self._early_disarm)
+                self._early_disarm = None
 
-    def _confirm_disarm(self, data):
-        if not self._disarm_published and (self._disarm_ack is not None or self._last_arm_robot_ts is not None):
-            return
-        if self._last_arm_robot_ts is not None:
-            if (robot_stamp(data) or 0) <= self._last_arm_robot_ts:
-                return
-            if self._arm_generation is not None and data.get('generation_id') != self._arm_generation:
-                return
-            self._last_arm_robot_ts = self._arm_generation = None
-        self.disarm_confirmed = True
+    def _confirm_disarm(self, data) -> bool:
+        stamp = robot_stamp(data)
+        generation = data.get('generation_id')
         if self._disarm_ack is not None:
-            self._disarm_ack.set()
+            if not self._disarm_published:
+                # Only startup reconciliation may use a reply received during send.
+                if self._last_arm_robot_ts is None:
+                    self._early_disarm = dict(data)
+                return False
+            if self._last_arm_robot_ts is not None or self._gate_robot_ts or stamp is not None:
+                if stamp is None or stamp < self._disarm_wall - MAX_CLOCK_SKEW_SEC:
+                    return False
+                # Without an autonomous arm witness, a pre-arm snapshot can
+                # match even the generation. Round the upper skew bound out.
+                if (self._autonomous_arm_wall is not None and self._confirmed_arm is None
+                        and stamp <= math.nextafter(self._autonomous_arm_wall + MAX_CLOCK_SKEW_SEC, math.inf)):
+                    return False
+        elif self._last_arm_robot_ts is not None:
+            # Lease expiry or goal completion must follow a witnessed active arm.
+            if self.state not in ARMED or self._confirmed_arm is None:
+                return False
+            state, epoch, gen, confirmed_stamp = self._confirmed_arm
+            if (state != self.state or epoch != data.get('session_epoch')
+                    or type(generation) is not int or generation != gen
+                    or stamp is None or stamp <= confirmed_stamp):
+                return False
+        if self._last_arm_robot_ts is not None:
+            if stamp is None or stamp <= self._last_arm_robot_ts:
+                return False
+            if self._arm_generation is not None and (
+                    type(generation) is not int or generation != self._arm_generation):
+                return False
+            self._last_arm_robot_ts = self._arm_generation = self._arm_epoch = self._confirmed_arm = None
+            self._autonomous_arm_wall = None
+        self.disarm_confirmed = True
+        self._disarm_ack = None
+        return True
 
     async def disarm(self, client_id=None, reason='operator_disarm', zero_lease=None):
         brake = self.session_epoch, self.last_seq + 1, zero_lease or self.control_lease_id
@@ -225,21 +257,36 @@ class SafetyCoordinator:
         # The gate retains its last arm epoch on stop. The PC independently
         # increments session_epoch on invalidation, so it isn't an ack floor.
         epoch, stamp = data.get('session_epoch'), robot_stamp(data)
+        generation = data.get('generation_id')
+        if type(generation) is int:
+            self._highest_generation_id = max(self._highest_generation_id, generation)
         ordered = type(epoch) is int and epoch >= self._gate_epoch and (
             not self._gate_robot_ts or (stamp is not None and stamp > self._gate_robot_ts))
+        if (remote in ARMED and self.state in ARMED and self._confirmed_arm is not None
+                and stamp is not None and stamp <= self._gate_robot_ts):
+            return
+        if remote == SafetyState.DISARMED:
+            if not ordered or not self._confirm_disarm(data):
+                if ordered and self._arms_in_flight:
+                    self._safety_revision += 1
+                return
         if ordered:
             self._gate_epoch = epoch
             self._gate_robot_ts = stamp or 0.0
-        elif remote == SafetyState.DISARMED:
-            return
         self._last_gate_report = dict(data)
         if remote in ARMED:
             self._gate_robot_ts = max(self._gate_robot_ts, stamp or 0.0)
-            generation = data.get('generation_id') if remote == SafetyState.ARMED_AUTONOMOUS else None
-            self._issuing_arm(self._gate_epoch, generation)
-        elif remote == SafetyState.DISARMED:
-            self._confirm_disarm(data)
-        else:
+            self._invalidate_disarm()
+            # Remote reports cannot redefine the locally issued arm identity.
+            if self._arm_epoch is None and remote == SafetyState.ARMED_AUTONOMOUS:
+                self._arm_generation = generation
+            matches = (self._arm_generation is None if remote == SafetyState.ARMED_MANUAL else
+                       generation == self._arm_generation and
+                       data.get('active_trial_id', self.active_trial_id) == self.active_trial_id)
+            if (ordered and matches and stamp is not None and epoch == self._arm_epoch
+                    and type(generation) is int):
+                self._confirmed_arm = (remote, epoch, generation, stamp)
+        elif remote in LATCHES:
             self.disarm_confirmed = ordered and (self._disarm_ack is None or self._disarm_published)
         self.session_epoch = max(self.session_epoch, self._gate_epoch)
         self.config_revision = max(self.config_revision, int(data.get('config_revision', 1)))
@@ -294,12 +341,18 @@ class SafetyCoordinator:
 
     def _issuing_arm(self, epoch, generation=None):
         # Even a timeout can mean the gate applied the command.
+        self._gate_epoch = self._arm_epoch = epoch
+        self._arm_generation = generation
+        self._autonomous_arm_wall = (getattr(self.rosbridge, '_wall_clock', time.time)()
+                                     if generation is not None else None)
+        self._invalidate_disarm()
+
+    def _invalidate_disarm(self):
         self.disarm_confirmed = False
         self._disarm_ack = None
         self._disarm_published = False
-        self._gate_epoch = epoch
         self._last_arm_robot_ts = self._gate_robot_ts
-        self._arm_generation = generation
+        self._confirmed_arm = None
 
     async def arm_manual(self, client_id):
         self._require_owner(client_id)
@@ -331,11 +384,12 @@ class SafetyCoordinator:
                 self._issuing_arm(arm_epoch)
 
             prior_report = self._last_gate_report
+            revision = self._safety_revision
             await self._command('ARM_MANUAL', SafetyState.ARMED_MANUAL, before_send=issue_arm,
                                 session_epoch=arm_epoch, lease_id=lease)
             if self._last_gate_report is not prior_report and self.robot_reported_state != SafetyState.ARMED_MANUAL:
                 raise HTTPException(409, 'Gate acknowledgement superseded')
-            if (self.disarm_confirmed or self.state != SafetyState.DISARMED
+            if (self.disarm_confirmed or self.state != SafetyState.DISARMED or revision != self._safety_revision
                     or lease != self.control_lease_id or arm_epoch != self.session_epoch):
                 raise HTTPException(409, 'Arming interrupted')
             self.state = SafetyState.ARMED_MANUAL
@@ -428,8 +482,11 @@ class SafetyCoordinator:
         return self.snapshot()
 
     def set_autonomous_armed(self, trial_id, generation_id):
+        if type(generation_id) is not int or generation_id <= self._highest_generation_id:
+            raise HTTPException(409, 'generation_id must strictly increase')
         if self.state != SafetyState.DISARMED:
             raise HTTPException(409, 'DISARMED required')
+        self._highest_generation_id = generation_id
         # Autonomous arms retain the manual epoch, including through soft_stop.
         self._issuing_arm(self._gate_epoch, generation_id)
         self.state = SafetyState.ARMED_AUTONOMOUS
@@ -495,18 +552,6 @@ class SafetyCoordinator:
             raise HTTPException(409, 'Cannot restart ROS while arming or armed')
 
     async def verify_safe_to_restart_ros(self):
-        self.assert_not_arming()
-        if (self.state == SafetyState.DISARMED and self._last_arm_robot_ts is not None
-                and self.rosbridge.is_connected):
-            ack = self._begin_disarm()
-            try:
-                async with asyncio.timeout(1):
-                    await self._publish_disarm(ack, 'restart_ros')
-                    await ack.wait()
-            except Exception as exc:
-                raise HTTPException(409, 'Robot did not confirm DISARM before restart') from exc
-            if self._disarm_ack is not ack or not self.rosbridge.is_connected:
-                raise HTTPException(409, 'Disarm interrupted')
         self.assert_can_restart_ros()
 
     def assert_can_restart_ros(self):

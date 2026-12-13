@@ -13,6 +13,7 @@ from app.models.schemas import TopicHealthStatus
 # the safety tunnel. The robot's inference watchdog still checks Image itself.
 CAMERA = '/astra_cam/rgb/camera_info'
 PREFIX = '/jetauto_studio/'
+MAX_CLOCK_SKEW_SEC = 0.05
 
 
 def robot_stamp(data):
@@ -168,8 +169,10 @@ class RosbridgeClient:
         # A buffered pre-fault capture can arrive after the PC saw the fault.
         # Preserve the capture floor across repeated runner and gate reports.
         self._fault_pc_mono = self._clock()
+        if type(robot_stamp) not in (int, float) or not math.isfinite(robot_stamp) or robot_stamp <= 0:
+            robot_stamp = self._wall_clock() + MAX_CLOCK_SKEW_SEC
         self._fault_robot_stamp = max(self._fault_robot_stamp, self._last_stamp or 0.0,
-                                      robot_stamp or 0.0)
+                                      robot_stamp)
         self._arrivals.clear()
         self._stamps.clear()
         self._last_fresh = None
@@ -214,7 +217,7 @@ class RosbridgeClient:
                 arrival <= self._fault_pc_mono or stamp <= self._fault_robot_stamp):
             return
         delay = self._wall_clock() - stamp
-        if not math.isfinite(delay) or delay < -.05:
+        if not math.isfinite(delay) or delay < -MAX_CLOCK_SKEW_SEC:
             return
         self._stagnant = False
         self._last_stamp = stamp
