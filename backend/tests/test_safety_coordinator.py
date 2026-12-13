@@ -1671,13 +1671,15 @@ async def test_delayed_prearm_disarmed_cannot_confirm_failed_autonomous_stop(tmp
 
 async def test_restart_waits_for_newer_disarm_after_autonomous_arm(tmp_path):
     gate, ros, transport = SafetyGateCore(), FakeRosbridge(), FakeTransport()
-    ros._wall_clock = lambda: 100.1  # Witnessed arm permits the lower skew boundary.
+    wall = [99.98]
+    ros._wall_clock = lambda: wall[0]
     app = create_app(settings_for(tmp_path), transport=transport, rosbridge=ros)
     coord = app.state.safety_coordinator
     await coord.on_robot_state(dict(gate.snapshot(), timestamp=100.0))
     assert gate.arm_autonomous("trial", 1, True, True, [])[0]
     coord.set_autonomous_armed("trial", 1)
     await coord.on_robot_state(dict(gate.snapshot(), timestamp=100.04))
+    wall[0] = 100.1
     await coord.disarm()
     gate.soft_stop()
     await coord.on_robot_state(dict(gate.snapshot(), timestamp=100.04))
@@ -1776,6 +1778,82 @@ async def test_delayed_matching_generation_after_lost_arm_is_not_delivery_proof(
     gate.soft_stop()
     await coord.on_robot_state(dict(gate.snapshot(), stamp_ms=100151))
     coord.assert_can_restart_ros()
+
+
+@pytest.mark.parametrize("disarm", ["none", "before_delayed_arm", "after_delayed_arm"])
+async def test_delayed_matching_arm_and_stop_cannot_unlock_restart(tmp_path, disarm):
+    gate, ros, transport = SafetyGateCore(), FakeRosbridge(), FakeTransport()
+    wall = [100.100]
+    ros._wall_clock = lambda: wall[0]
+    app = create_app(settings_for(tmp_path), transport=transport, rosbridge=ros)
+    coord = app.state.safety_coordinator
+    await coord.on_robot_state(dict(gate.snapshot(), stamp_ms=100000))
+    assert gate.arm_autonomous("trial", 1, True, True, [])[0]
+    delayed_arm = dict(gate.snapshot(), stamp_ms=100070)
+    gate.soft_stop()
+    delayed_stop = dict(gate.snapshot(), stamp_ms=100090)
+
+    # The PC missed both reports. The new trial reuses both identifiers.
+    assert gate.arm_autonomous("trial", 1, True, True, [])[0]
+    coord.set_autonomous_armed("trial", 1)
+    if disarm == "before_delayed_arm":
+        await coord.disarm()
+    await coord.on_robot_state(delayed_arm)
+    if disarm == "after_delayed_arm":
+        await coord.disarm()
+    await coord.on_robot_state(delayed_stop)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+                           headers=AUTH_HEADERS) as client:
+        assert (await client.post("/api/robot/restart-ros")).status_code == 409
+        assert gate.state == "ARMED_AUTONOMOUS" and not transport.restarted_services
+        assert not coord.disarm_confirmed
+        if disarm == "none":
+            assert coord.state == "ARMED_AUTONOMOUS" and coord.active_trial_id == "trial"
+        wall[0] = 100.111  # Robot clock leads the PC by 40 ms.
+        gate.soft_stop()
+        await coord.on_robot_state(dict(gate.snapshot(), stamp_ms=100150))
+        assert not coord.disarm_confirmed
+        await coord.on_robot_state(dict(gate.snapshot(), stamp_ms=100151))
+        assert coord.disarm_confirmed
+        assert (await client.post("/api/robot/restart-ros")).status_code == 200
+    assert [cmd["command"] for cmd in ros.safety_cmds] == ([] if disarm == "none" else ["DISARM"])
+
+
+@pytest.mark.parametrize("remote", ["ARMED_AUTONOMOUS", "DISARMED", "ARMED_MANUAL"])
+async def test_reconnect_confirms_stop_of_newer_gate_arm(tmp_path, remote):
+    gate, ros, transport = SafetyGateCore(), FakeRosbridge(), FakeTransport()
+    wall = [100.0]
+    ros._wall_clock = lambda: wall[0]
+    app = create_app(settings_for(tmp_path), transport=transport, rosbridge=ros)
+    coord = app.state.safety_coordinator
+    assert gate.arm_autonomous("first", 1, True, True, [])[0]
+    coord.set_autonomous_armed("first", 1)
+    await coord.on_robot_state(dict(gate.snapshot(), stamp_ms=100005))
+    ros.is_connected = False
+    await coord.on_link_loss()
+    gate.soft_stop()
+    if remote == "ARMED_MANUAL":
+        assert gate.arm_manual(1, "lease", [])[0]
+    else:
+        assert gate.arm_autonomous("second", 2, True, True, [])[0]
+        if remote == "DISARMED":
+            gate.soft_stop()
+    assert gate.state == remote
+    ros.is_connected = True
+    wall[0] = 100.100 if remote == "DISARMED" else 100.020
+    await coord.on_reconnect(dict(gate.snapshot(), timestamp=wall[0]))
+    assert not coord.disarm_confirmed
+    assert [cmd["command"] for cmd in ros.safety_cmds] == ["DISARM"]
+    gate.soft_stop()
+    if remote == "ARMED_AUTONOMOUS":
+        await coord.on_robot_state(dict(gate.snapshot(), generation_id=1, stamp_ms=100025))
+        assert not coord.disarm_confirmed
+    await coord.on_robot_state(dict(gate.snapshot(), timestamp=wall[0] + 0.010))
+    assert coord.disarm_confirmed
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+                           headers=AUTH_HEADERS) as client:
+        assert (await client.post("/api/robot/restart-ros")).status_code == 200
 
 
 async def test_later_explicit_disarm_can_confirm_immediately_after_lost_arm(tmp_path):

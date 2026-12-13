@@ -173,9 +173,18 @@ class SafetyCoordinator:
                 self._record_robot_state(self._early_disarm)
                 self._early_disarm = None
 
+    def _after_autonomous_arm(self, stamp) -> bool:
+        # A prior trial can reuse both identifiers, even in a matching arm report.
+        if self._autonomous_arm_wall is None:
+            return True
+        upper = math.nextafter(self._autonomous_arm_wall + MAX_CLOCK_SKEW_SEC, math.inf)
+        return stamp is not None and stamp > upper
+
     def _confirm_disarm(self, data) -> bool:
         stamp = robot_stamp(data)
         generation = data.get('generation_id')
+        if not self._after_autonomous_arm(stamp):
+            return False
         if self._disarm_ack is not None:
             if not self._disarm_published:
                 # Only startup reconciliation may use a reply received during send.
@@ -185,11 +194,10 @@ class SafetyCoordinator:
             if self._last_arm_robot_ts is not None or self._gate_robot_ts or stamp is not None:
                 if stamp is None or stamp < self._disarm_wall - MAX_CLOCK_SKEW_SEC:
                     return False
-                # Without an autonomous arm witness, a pre-arm snapshot can
-                # match even the generation. Round the upper skew bound out.
-                if (self._autonomous_arm_wall is not None and self._confirmed_arm is None
-                        and stamp <= math.nextafter(self._autonomous_arm_wall + MAX_CLOCK_SKEW_SEC, math.inf)):
-                    return False
+            # A newer stopped generation also supersedes the old single-slot arm.
+            if self._arm_generation is not None and (
+                    type(generation) is not int or generation < self._arm_generation):
+                return False
         elif self._last_arm_robot_ts is not None:
             # Lease expiry or goal completion must follow a witnessed active arm.
             if self.state not in ARMED or self._confirmed_arm is None:
@@ -201,9 +209,6 @@ class SafetyCoordinator:
                 return False
         if self._last_arm_robot_ts is not None:
             if stamp is None or stamp <= self._last_arm_robot_ts:
-                return False
-            if self._arm_generation is not None and (
-                    type(generation) is not int or generation != self._arm_generation):
                 return False
             self._last_arm_robot_ts = self._arm_generation = self._arm_epoch = self._confirmed_arm = None
             self._autonomous_arm_wall = None
@@ -276,10 +281,22 @@ class SafetyCoordinator:
         self._last_gate_report = dict(data)
         if remote in ARMED:
             self._gate_robot_ts = max(self._gate_robot_ts, stamp or 0.0)
-            self._invalidate_disarm()
-            # Remote reports cannot redefine the locally issued arm identity.
-            if self._arm_epoch is None and remote == SafetyState.ARMED_AUTONOMOUS:
-                self._arm_generation = generation
+            # A delayed copy of the arm must not cancel an outstanding DISARM.
+            delayed_arm = (self._disarm_ack is not None and remote == SafetyState.ARMED_AUTONOMOUS
+                           and type(epoch) is int and epoch == self._arm_epoch
+                           and type(generation) is int and generation == self._arm_generation
+                           and stamp is not None and not self._after_autonomous_arm(stamp))
+            self._invalidate_disarm(preserve_request=delayed_arm)
+            if self.state not in ARMED and not self._arms_in_flight:
+                if (remote == SafetyState.ARMED_AUTONOMOUS and type(generation) is int
+                        and (self._arm_epoch is None or self._arm_generation is None
+                             or generation > self._arm_generation)):
+                    self._arm_epoch, self._arm_generation = epoch, generation
+                    self._autonomous_arm_wall = None
+                elif (remote == SafetyState.ARMED_MANUAL and type(epoch) is int
+                      and (self._arm_epoch is None or epoch > self._arm_epoch)):
+                    self._arm_epoch, self._arm_generation = epoch, None
+                    self._autonomous_arm_wall = None
             matches = (self._arm_generation is None if remote == SafetyState.ARMED_MANUAL else
                        generation == self._arm_generation and
                        data.get('active_trial_id', self.active_trial_id) == self.active_trial_id)
@@ -347,10 +364,11 @@ class SafetyCoordinator:
                                      if generation is not None else None)
         self._invalidate_disarm()
 
-    def _invalidate_disarm(self):
+    def _invalidate_disarm(self, *, preserve_request=False):
         self.disarm_confirmed = False
-        self._disarm_ack = None
-        self._disarm_published = False
+        if not preserve_request:
+            self._disarm_ack = None
+            self._disarm_published = False
         self._last_arm_robot_ts = self._gate_robot_ts
         self._confirmed_arm = None
 
