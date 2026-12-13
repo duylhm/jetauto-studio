@@ -9,21 +9,24 @@ import uuid
 import websockets
 from app.models.schemas import TopicHealthStatus
 
-CAMERA = '/astra_cam/rgb/image_raw'
+# Astra publishes CameraInfo with the RGB frame stamp. Keep raw pixels off
+# the safety tunnel. The robot's inference watchdog still checks Image itself.
+CAMERA = '/astra_cam/rgb/camera_info'
 PREFIX = '/jetauto_studio/'
 
 
 class RosbridgeClient:
-    def __init__(self, clock_fn=time.monotonic):
+    def __init__(self, clock_fn=time.monotonic, wall_clock_fn=time.time):
         self._clock = clock_fn
+        self._wall_clock = wall_clock_fn
         self._ws = None
         self._reader = None
         self.is_connected = False
         self.latest_robot_safety_state = None
         self._callbacks = {}
         self._pending = {}
-        self._arrivals = deque(maxlen=100)
-        self._stamps = deque(maxlen=100)
+        self._arrivals = deque(maxlen=5)
+        self._stamps = deque(maxlen=5)
         self._last_fresh = None
         self._last_stamp = None
         self._stagnant = False
@@ -64,8 +67,11 @@ class RosbridgeClient:
         self._reader = asyncio.create_task(self._receive())
         try:
             for topic in (PREFIX + 'safety_state', '/odom', '/scan', '/waypoint', CAMERA, PREFIX + 'runner_status'):
-                await self._send({'op': 'subscribe', 'topic': topic, 'queue_length': 1,
-                                  'throttle_rate': 100 if topic in ('/odom', '/scan', '/waypoint') else 0})
+                subscription = {'op': 'subscribe', 'topic': topic, 'queue_length': 1,
+                                'throttle_rate': 100 if topic in ('/odom', '/scan', '/waypoint') else 0}
+                if topic == CAMERA:
+                    subscription['type'] = 'sensor_msgs/CameraInfo'
+                await self._send(subscription)
             for topic in (PREFIX + 'cmd_vel_teleop', PREFIX + 'safety_cmd'):
                 await self._send({'op': 'advertise', 'topic': topic, 'type': 'std_msgs/String'})
         except Exception:
@@ -119,9 +125,12 @@ class RosbridgeClient:
             return self.latest_robot_safety_state
         return await asyncio.wait_for(wait(), timeout)
 
-    async def command_and_wait(self, command, expected_state, timeout=2.0, **fields):
+    async def command_and_wait(self, command, expected_state, timeout=2.0, *, before_send=None, **fields):
         async with self._command_lock:
             version = self._state_version
+            # Synchronous revalidation after queuing. ESTOP bypasses this lock.
+            if before_send:
+                before_send()
             await self.publish_safety_cmd(command, **fields)
 
             async def wait():
@@ -142,9 +151,18 @@ class RosbridgeClient:
     def get_camera_health(self):
         if self._last_fresh is None:
             return TopicHealthStatus(topic=CAMERA, hz=0.0, age_sec=1e9, status='fault')
-        age = max(0.0, self._clock() - self._last_fresh)
-        # Rate uses advancing camera stamps; repeated stamps never refresh health.
-        hz = (len(self._stamps) - 1) / (self._stamps[-1] - self._stamps[0]) if len(self._stamps) > 1 else 0.0
+        now = self._clock()
+        age = max(0.0, now - self._last_fresh)
+        # Measure completed intervals on both clocks. Allow one more interval
+        # for the next frame before counting silence against the delivery rate.
+        capture = self._stamps[-1] - self._stamps[0]
+        delivery = self._arrivals[-1] - self._arrivals[0]
+        count = len(self._arrivals)
+        hz = 0.0
+        if capture > 0 and delivery > 0 and now >= self._arrivals[-1]:
+            hz = min((count - 1) / max(capture, delivery), count / (now - self._arrivals[0]))
+            # ROS epoch stamps lose sub-microsecond precision as floats.
+            hz = round(hz, 5)
         if age > 1 or self._stagnant or not self.is_connected:
             status = 'fault'
         else:
@@ -155,6 +173,24 @@ class RosbridgeClient:
     def _stamp(msg):
         stamp = msg.get('header', {}).get('stamp', {})
         return stamp.get('secs', 0) + stamp.get('nsecs', 0) / 1e9
+
+    def _observe_camera(self, msg):
+        self.frame_count += 1
+        self._stagnant = True
+        stamp = self._stamp(msg)
+        if not math.isfinite(stamp) or stamp <= 0 or (self._last_stamp is not None and stamp <= self._last_stamp):
+            return
+        # ROS header.stamp uses wall time. Carry the delay at receipt forward
+        # on the monotonic clock so later wall-clock jumps cannot refresh it.
+        arrival = self._clock()
+        delay = self._wall_clock() - stamp
+        if not math.isfinite(delay) or delay < -.05:
+            return
+        self._stagnant = False
+        self._last_stamp = stamp
+        self._last_fresh = arrival - max(0.0, delay)
+        self._arrivals.append(arrival)
+        self._stamps.append(stamp)
 
     async def _receive(self):
         try:
@@ -170,16 +206,7 @@ class RosbridgeClient:
                         continue
                     topic, msg = packet.get('topic'), packet.get('msg', {})
                     if topic == CAMERA:
-                        stamp = self._stamp(msg)
-                        self.frame_count += 1
-                        if stamp <= 0 or (self._last_stamp is not None and stamp <= self._last_stamp):
-                            self._stagnant = True
-                        else:
-                            self._stagnant = False
-                            self._last_stamp = stamp
-                            self._last_fresh = self._clock()
-                            self._arrivals.append(self._clock())
-                            self._stamps.append(stamp)
+                        self._observe_camera(msg)
                     elif topic in (PREFIX + 'safety_state', PREFIX + 'runner_status'):
                         data = json.loads(msg['data'])
                         if topic.endswith('safety_state'):

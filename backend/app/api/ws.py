@@ -53,4 +53,4 @@ async def websocket_endpoint(websocket: WebSocket):
         pass
     finally:
         if registered:
-            await coord.disconnect_client(client_id)
+            await coord.disconnect_client(client_id, websocket)

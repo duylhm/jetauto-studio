@@ -5,7 +5,7 @@ from pathlib import Path
 import shlex
 from typing import Protocol
 import asyncssh
-from app.models.schemas import RobotResourceMetrics
+from app.models.schemas import ROS_BRINGUP_SERVICES, RobotResourceMetrics
 
 class RobotTransport(Protocol):
     is_connected: bool
@@ -113,6 +113,8 @@ class AsyncSSHTransport:
         return RobotResourceMetrics.model_validate_json(await self._python(code))
 
     async def restart_ros_service(self, service_name='start_app_node.service'):
+        if service_name not in ROS_BRINGUP_SERVICES:
+            raise ValueError('Unapproved ROS bringup service')
         code = "import sys,json,subprocess; p=json.load(sys.stdin); subprocess.run(['sudo','-n','systemctl','restart','--',p['service_name']],check=True,timeout=30); print('ROS service restarted')"
         return (await self._python(code, {'service_name': service_name})).strip()
 

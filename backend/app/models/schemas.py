@@ -1,6 +1,6 @@
 """Models following frozen OpenAPI contract revision 1."""
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import BaseModel, Field
 
@@ -92,8 +92,12 @@ class RobotStatusResponse(BaseModel):
     camera_health: TopicHealthStatus | None = None
 
 
-class RestartRosRequest(BaseModel):
-    service_name: str = 'start_app_node.service'
+RosBringupService = Literal['start_app_node', 'start_app_node.service']
+ROS_BRINGUP_SERVICES = frozenset(get_args(RosBringupService))
+
+
+class RestartRosRequest(BaseModel, extra='forbid'):
+    service_name: RosBringupService = 'start_app_node.service'
 
 
 class RestartRosResponse(BaseModel):
