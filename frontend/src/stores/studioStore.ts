@@ -63,7 +63,7 @@ function createTrialTracker() {
   function closeTrials(activeTrial: StudioStore["activeTrial"], generation: number, trialId?: string) {
     if (trialId !== undefined) closedTrialIds.add(trialId);
     closedThroughGenerationId = Math.max(closedThroughGenerationId, generation);
-    if (closedThroughGenerationId >= highestObservedGenerationId) openId = null;
+    if (closedThroughGenerationId >= highestObservedGenerationId || openId === trialId) openId = null;
     if (activeTrial && (closedTrialIds.has(activeTrial.trial_id)
       || activeTrial.generation_id <= closedThroughGenerationId)) {
       closedTrialIds.add(activeTrial.trial_id);
@@ -74,10 +74,10 @@ function createTrialTracker() {
 
   function openTrial(activeTrial: StudioStore["activeTrial"], generation: number, trialId: string,
     status?: C.TrialStatusFrame) {
+    if (closedTrialIds.has(trialId)) return activeTrial?.trial_id === trialId ? null : activeTrial;
     // A replacement in the same generation retires only the previous ID.
     const replacedId = activeTrial && activeTrial.trial_id !== trialId ? activeTrial.trial_id : undefined;
     const current = closeTrials(activeTrial, generation - 1, replacedId);
-    if (closedTrialIds.has(trialId)) return closeTrials(current, generation);
     openId = trialId;
     return status ?? current;
   }
@@ -89,13 +89,15 @@ function createTrialTracker() {
     highestObservedGenerationId = Math.max(highestObservedGenerationId, generation_id);
 
     if (!trial_id) return activeTrial;
-    if (terminalRunnerStates.has(runner_state)) {
-      return closeTrials(activeTrial, generation_id, trial_id);
+    // A late status can reveal the generation of a trial already stopped via REST.
+    if (terminalRunnerStates.has(runner_state) || closedTrialIds.has(trial_id)) {
+      const ownedByOtherInSameGen =
+        (generation_id === highestObservedGenerationId && openId !== null && openId !== trial_id)
+        || (activeTrial !== null && activeTrial.generation_id === generation_id && activeTrial.trial_id !== trial_id);
+      return closeTrials(activeTrial, ownedByOtherInSameGen ? generation_id - 1 : generation_id, trial_id);
     }
     if (generation_id <= closedThroughGenerationId || generation_id < highestObservedGenerationId
       || (activeTrial && generation_id < activeTrial.generation_id)) return activeTrial;
-    // A delayed update from the replaced ID cannot close its successor.
-    if (activeTrial?.generation_id === generation_id && closedTrialIds.has(trial_id)) return activeTrial;
     // Before the first status, honor the ID announced by safety.state.
     if (!activeTrial && openId !== null && trial_id !== openId) return null;
     return openTrial(activeTrial, generation_id, trial_id, frame);

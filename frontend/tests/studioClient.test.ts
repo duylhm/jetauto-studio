@@ -377,6 +377,47 @@ it.each([1, 2])("retires the previous ID from generation %i when another trial t
   expect(store.getState().activeTrial).toBeNull();
 });
 
+it.each(["before", "after"] as const)("preserves B when A stops %s B's first READY in generation 2", timing => {
+  const { store, socket } = setup();
+  const armed = { ...state("ARMED_AUTONOMOUS"), active_trial_id: "B", generation_id: 2 };
+  const ready = trial("B", 2, "READY");
+  socket.receive(trial("A", 2, "LOADING"));
+  socket.receive(armed);
+  expect(store.getState().activeTrial).toBeNull();
+  if (timing === "after") {
+    socket.receive(ready);
+    expect(store.getState().activeTrial).toEqual(ready);
+  }
+  socket.receive(trial("A", 2, "STOPPED"));
+  expect(store.getState().activeTrial).toEqual(timing === "after" ? ready : null);
+  socket.receive(ready);
+  expect(store.getState().activeTrial).toEqual(ready);
+  socket.receive(armed);
+  expect(store.getState().activeTrial).toEqual(ready);
+  socket.receive(ready);
+  expect(store.getState().activeTrial).toEqual(ready);
+
+  socket.receive(trial("B", 2, "STOPPED"));
+  expect(store.getState().activeTrial).toBeNull();
+  socket.receive(ready);
+  expect(store.getState().activeTrial).toBeNull();
+});
+
+it("ignores a stale safety announcement naming the retired ID before and after B is ready", () => {
+  const { store, socket } = setup();
+  const stale = { ...state("ARMED_AUTONOMOUS"), active_trial_id: "A", generation_id: 2 };
+  const ready = trial("B", 2, "READY");
+  socket.receive(trial("A", 2, "LOADING"));
+  socket.receive({ ...stale, active_trial_id: "B" });
+  socket.receive(stale);
+  socket.receive(trial("other", 2));
+  expect(store.getState().activeTrial).toBeNull();
+  socket.receive(ready);
+  expect(store.getState().activeTrial).toEqual(ready);
+  socket.receive(stale);
+  expect(store.getState().activeTrial).toEqual(ready);
+});
+
 it("rejects stale and mismatched statuses without clearing a newer trial", () => {
   const { store, socket } = setup();
   socket.receive(trial("a", 1));
