@@ -239,13 +239,13 @@ it("preserves pre-arm warmup through older DISARMED broadcasts until its own gen
   expect(store.getState().activeTrial).toBeNull();
 });
 
-it("retains the active trial when DISARMED still names a trial", () => {
+it("clears a closed generation even when DISARMED still names the trial", () => {
   const { store, socket } = setup();
   socket.receive(trial("t1", 1, "LOADING"));
   socket.receive({ ...state("DISARMED"), active_trial_id: "t1", generation_id: 1 });
-  expect(store.getState().activeTrial?.runner_state).toBe("LOADING");
+  expect(store.getState().activeTrial).toBeNull();
   socket.receive(trial("t1", 1));
-  expect(store.getState().activeTrial?.runner_state).toBe("LOADING");
+  expect(store.getState().activeTrial).toBeNull();
 });
 
 it.each(["ESTOP_LATCHED", "FAULT_LOCKED"] as const)("closes pre-arm warmup on generation 0 %s", mode => {
@@ -338,6 +338,42 @@ it("still invalidates pre-arm warmup when manual control takes over", () => {
   socket.receive(state("ARMED_MANUAL"));
   expect(store.getState().activeTrial).toBeNull();
   socket.receive(trial("a", 1));
+  expect(store.getState().activeTrial).toBeNull();
+});
+
+it("clears an older warmup immediately when a newer trial stops", () => {
+  const { store, socket } = setup();
+  const loading = trial("a", 1, "LOADING");
+  socket.receive(loading);
+  expect(store.getState().activeTrial).toEqual(loading);
+  socket.receive(trial("b", 2, "STOPPED"));
+  expect(store.getState().activeTrial).toBeNull();
+  socket.receive(trial("a", 1, "READY"));
+  expect(store.getState().activeTrial).toBeNull();
+  socket.receive(trial("a", 1, "STOPPED"));
+  expect(store.getState().activeTrial).toBeNull();
+});
+
+it("preserves a newer ready trial through delayed stop and ready frames", () => {
+  const { store, socket } = setup();
+  const ready = trial("b", 2, "READY");
+  socket.receive(ready);
+  expect(store.getState().activeTrial).toEqual(ready);
+  socket.receive(trial("a", 1, "STOPPED"));
+  expect(store.getState().activeTrial).toEqual(ready);
+  socket.receive(trial("a", 1, "READY"));
+  expect(store.getState().activeTrial).toEqual(ready);
+});
+
+it.each([1, 2])("retires the previous ID from generation %i when another trial takes over generation 2", generation => {
+  const { store, socket } = setup();
+  socket.receive(trial("a", generation, "LOADING"));
+  const ready = trial("b", 2);
+  socket.receive(ready);
+  expect(store.getState().activeTrial).toEqual(ready);
+  socket.receive(trial("a", generation));
+  expect(store.getState().activeTrial).toEqual(ready);
+  socket.receive(trial("a", 3));
   expect(store.getState().activeTrial).toBeNull();
 });
 

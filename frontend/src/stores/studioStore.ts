@@ -60,9 +60,26 @@ function createTrialTracker() {
   let highestObservedGenerationId = 0;
   let openId: string | null = null;
 
-  function closeThrough(generation: number) {
+  function closeTrials(activeTrial: StudioStore["activeTrial"], generation: number, trialId?: string) {
+    if (trialId !== undefined) closedTrialIds.add(trialId);
     closedThroughGenerationId = Math.max(closedThroughGenerationId, generation);
     if (closedThroughGenerationId >= highestObservedGenerationId) openId = null;
+    if (activeTrial && (closedTrialIds.has(activeTrial.trial_id)
+      || activeTrial.generation_id <= closedThroughGenerationId)) {
+      closedTrialIds.add(activeTrial.trial_id);
+      return null;
+    }
+    return activeTrial;
+  }
+
+  function openTrial(activeTrial: StudioStore["activeTrial"], generation: number, trialId: string,
+    status?: C.TrialStatusFrame) {
+    // A replacement in the same generation retires only the previous ID.
+    const replacedId = activeTrial && activeTrial.trial_id !== trialId ? activeTrial.trial_id : undefined;
+    const current = closeTrials(activeTrial, generation - 1, replacedId);
+    if (closedTrialIds.has(trialId)) return closeTrials(current, generation);
+    openId = trialId;
+    return status ?? current;
   }
 
   function trackStatus(activeTrial: StudioStore["activeTrial"], frame: C.TrialStatusFrame) {
@@ -72,33 +89,27 @@ function createTrialTracker() {
     highestObservedGenerationId = Math.max(highestObservedGenerationId, generation_id);
 
     if (!trial_id) return activeTrial;
-    if (closedTrialIds.has(trial_id)) {
-      if (generation_id > 0) closeThrough(generation_id);
-      return activeTrial;
-    }
-    if (generation_id <= closedThroughGenerationId) return activeTrial;
     if (terminalRunnerStates.has(runner_state)) {
-      closedTrialIds.add(trial_id);
-      closeThrough(generation_id);
-      return activeTrial?.trial_id === trial_id ? null : activeTrial;
+      return closeTrials(activeTrial, generation_id, trial_id);
     }
-    if (generation_id < highestObservedGenerationId || (openId !== null && trial_id !== openId)) return activeTrial;
-    openId = trial_id;
-    return frame;
+    if (generation_id <= closedThroughGenerationId || generation_id < highestObservedGenerationId
+      || (activeTrial && generation_id < activeTrial.generation_id)) return activeTrial;
+    // A delayed update from the replaced ID cannot close its successor.
+    if (activeTrial?.generation_id === generation_id && closedTrialIds.has(trial_id)) return activeTrial;
+    // Before the first status, honor the ID announced by safety.state.
+    if (!activeTrial && openId !== null && trial_id !== openId) return null;
+    return openTrial(activeTrial, generation_id, trial_id, frame);
   }
 
   function invalidateAll(activeTrial: StudioStore["activeTrial"], generation = 0) {
-    closeThrough(Math.max(highestObservedGenerationId, Number.isSafeInteger(generation) ? generation : 0));
-    if (activeTrial) closedTrialIds.add(activeTrial.trial_id);
-    return null;
+    const through = Math.max(highestObservedGenerationId, Number.isSafeInteger(generation) ? generation : 0);
+    return closeTrials(activeTrial, through);
   }
 
   return (state: StudioStore, session: Readonly<StudioSession>, event?: C.ServerFrame, stoppedTrialId?: string) => {
     const { activeTrial } = state;
     if (stoppedTrialId !== undefined) {
-      closedTrialIds.add(stoppedTrialId);
-      if (stoppedTrialId === openId) closeThrough(highestObservedGenerationId);
-      return activeTrial?.trial_id === stoppedTrialId ? null : activeTrial;
+      return closeTrials(activeTrial, stoppedTrialId === openId ? highestObservedGenerationId : 0, stoppedTrialId);
     }
 
     const next = event?.type === "trial.status" ? trackStatus(activeTrial, event) : activeTrial;
@@ -115,23 +126,13 @@ function createTrialTracker() {
     if (event.safety_state === "DISARMED") {
       // The runner can warm up one generation ahead of the disarmed gate.
       if (!Number.isSafeInteger(generation_id)) return activeTrial;
-      closeThrough(generation_id);
-      if (active_trial_id === null && activeTrial && activeTrial.generation_id <= generation_id) {
-        closedTrialIds.add(activeTrial.trial_id);
-        return null;
-      }
-      return activeTrial;
+      return closeTrials(activeTrial, generation_id);
     }
     if (!active_trial_id) return invalidateAll(activeTrial, generation_id);
     if (!Number.isSafeInteger(generation_id) || generation_id < highestObservedGenerationId
       || generation_id <= closedThroughGenerationId) return activeTrial;
     highestObservedGenerationId = generation_id;
-    if (closedTrialIds.has(active_trial_id)) {
-      closeThrough(generation_id);
-      return null;
-    }
-    openId = active_trial_id;
-    return activeTrial?.generation_id === generation_id && activeTrial.trial_id === openId ? activeTrial : null;
+    return openTrial(activeTrial, generation_id, active_trial_id);
   };
 }
 
