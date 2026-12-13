@@ -25,6 +25,7 @@ interface StudioStore extends StudioSession {
   clearLatch: (keysIdle: boolean) => Promise<void>;
   armManual: () => Promise<void>;
   disarm: () => Promise<void>;
+  stopProfileTrial: C.StudioRestApi["stopProfileTrial"];
   connectRobot: (request: C.RobotConnectRequest) => Promise<void>;
   disconnectRobot: () => Promise<void>;
   restartRos: () => Promise<void>;
@@ -50,42 +51,87 @@ function waitForEstop(client: StudioClient): Promise<boolean> {
   });
 }
 
-// Generations strictly increase. Only the highest pair can still be open.
-// A null ID closes that generation too, including across reconnects.
+const terminalRunnerStates = new Set(["REACHED_GOAL", "FAULT", "STOPPED", "CANCELLED", "FAILED", "FAILED_RECORDING"]);
+
 function createTrialTracker() {
-  let highest = -1;
+  // REST can close an ID before WS tells us its generation.
+  const closedTrialIds = new Set<string>();
+  let closedThroughGenerationId = 0;
+  let highestObservedGenerationId = 0;
   let openId: string | null = null;
 
-  function close(generation = highest) {
-    if (Number.isSafeInteger(generation)) highest = Math.max(highest, generation);
-    openId = null;
+  function closeThrough(generation: number) {
+    closedThroughGenerationId = Math.max(closedThroughGenerationId, generation);
+    if (closedThroughGenerationId >= highestObservedGenerationId) openId = null;
+  }
+
+  function trackStatus(activeTrial: StudioStore["activeTrial"], frame: C.TrialStatusFrame) {
+    const { generation_id, trial_id, runner_state } = frame;
+    if (!Number.isSafeInteger(generation_id) || generation_id < 0) return activeTrial;
+    if (generation_id > highestObservedGenerationId) openId = null;
+    highestObservedGenerationId = Math.max(highestObservedGenerationId, generation_id);
+
+    if (!trial_id) return activeTrial;
+    if (closedTrialIds.has(trial_id)) {
+      if (generation_id > 0) closeThrough(generation_id);
+      return activeTrial;
+    }
+    if (generation_id <= closedThroughGenerationId) return activeTrial;
+    if (terminalRunnerStates.has(runner_state)) {
+      closedTrialIds.add(trial_id);
+      closeThrough(generation_id);
+      return activeTrial?.trial_id === trial_id ? null : activeTrial;
+    }
+    if (generation_id < highestObservedGenerationId || (openId !== null && trial_id !== openId)) return activeTrial;
+    openId = trial_id;
+    return frame;
+  }
+
+  function invalidateAll(activeTrial: StudioStore["activeTrial"], generation = 0) {
+    closeThrough(Math.max(highestObservedGenerationId, Number.isSafeInteger(generation) ? generation : 0));
+    if (activeTrial) closedTrialIds.add(activeTrial.trial_id);
     return null;
   }
 
   return (state: StudioStore, session: Readonly<StudioSession>, event?: C.ServerFrame, stoppedTrialId?: string) => {
+    const { activeTrial } = state;
+    if (stoppedTrialId !== undefined) {
+      closedTrialIds.add(stoppedTrialId);
+      if (stoppedTrialId === openId) closeThrough(highestObservedGenerationId);
+      return activeTrial?.trial_id === stoppedTrialId ? null : activeTrial;
+    }
+
+    const next = event?.type === "trial.status" ? trackStatus(activeTrial, event) : activeTrial;
     if (!session.wsConnected || isLatched(session.safetyState)) {
-      return close(event?.type === "safety.state" || event?.type === "trial.status" ? event.generation_id : highest);
+      return invalidateAll(next, event?.type === "safety.state" ? event.generation_id : 0);
     }
-    if (stoppedTrialId === openId) return close();
-    if (event?.type === "safety.state") {
-      const { generation_id, active_trial_id } = event;
-      if (session.safetyState === "DISARMED" || !active_trial_id) return close(generation_id);
-      if (!Number.isSafeInteger(generation_id) || generation_id < highest) return state.activeTrial;
-      if (generation_id === highest && openId === null) return null;
-      highest = generation_id;
-      openId = active_trial_id;
-      return state.activeTrial?.generation_id === highest && state.activeTrial.trial_id === openId
-        ? state.activeTrial : null;
+    if (event?.type !== "safety.state") {
+      // REST disarm has no generation, so close the observed trial on transition.
+      return session.safetyState === "DISARMED" && state.safetyState !== "DISARMED"
+        ? invalidateAll(next) : next;
     }
-    if (session.safetyState === "DISARMED" && state.safetyState !== "DISARMED") return close();
-    if (event?.type !== "trial.status") return state.activeTrial;
-    const { generation_id, trial_id, runner_state } = event;
-    if (!trial_id || !Number.isSafeInteger(generation_id) || generation_id < 0 || generation_id < highest
-      || (generation_id === highest && trial_id !== openId)) return state.activeTrial;
-    if (["REACHED_GOAL", "FAULT", "STOPPED"].includes(runner_state)) return close(generation_id);
-    highest = generation_id;
-    openId = trial_id;
-    return event;
+
+    const { generation_id, active_trial_id } = event;
+    if (event.safety_state === "DISARMED") {
+      // The runner can warm up one generation ahead of the disarmed gate.
+      if (!Number.isSafeInteger(generation_id)) return activeTrial;
+      closeThrough(generation_id);
+      if (active_trial_id === null && activeTrial && activeTrial.generation_id <= generation_id) {
+        closedTrialIds.add(activeTrial.trial_id);
+        return null;
+      }
+      return activeTrial;
+    }
+    if (!active_trial_id) return invalidateAll(activeTrial, generation_id);
+    if (!Number.isSafeInteger(generation_id) || generation_id < highestObservedGenerationId
+      || generation_id <= closedThroughGenerationId) return activeTrial;
+    highestObservedGenerationId = generation_id;
+    if (closedTrialIds.has(active_trial_id)) {
+      closeThrough(generation_id);
+      return null;
+    }
+    openId = active_trial_id;
+    return activeTrial?.generation_id === generation_id && activeTrial.trial_id === openId ? activeTrial : null;
   };
 }
 
@@ -153,6 +199,7 @@ export function createStudioStore(client: StudioClient) {
       async disarm() {
         await client.disarmSafety({ client_id: get().clientId });
       },
+      stopProfileTrial: (trialId, body) => client.stopProfileTrial(trialId, body),
       async connectRobot(request) {
         controller();
         const robotStatus = await client.connectRobot(request);

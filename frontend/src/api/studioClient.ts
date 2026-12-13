@@ -223,9 +223,9 @@ export class StudioClient implements C.StudioRestApi {
   }
 
   async stopProfileTrial(trial_id: string, body?: C.TrialStopRequest): Promise<C.TrialStopResponse> {
-    const socket = this.socket;
     const result = await this.request<C.TrialStopResponse>("POST", `/api/profiles/runs/${segment(trial_id)}/stop`, body);
-    if (socket === this.socket && result.stopped && result.trial_id === trial_id) {
+    // A confirmed stop belongs to the trial even if the socket has reconnected.
+    if (result.stopped && result.trial_id === trial_id) {
       for (const listener of this.listeners) listener(this.current, undefined, trial_id);
     }
     return result;

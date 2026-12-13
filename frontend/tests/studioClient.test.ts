@@ -195,6 +195,74 @@ function trial(trial_id: string, generation_id: number, runner_state = "READY"):
     close_hits: 0, confirm_frames: 2, message: "", stamp_ms: 123 };
 }
 
+it.each(["client", "store", "reconnect"])("remembers a REST stop before the first status via %s", async path => {
+  const { client, store, socket } = setup();
+  vi.stubGlobal("fetch", async () => Response.json({
+    trial_id: "t-unseen", stopped: true, safety_state: "DISARMED",
+  }));
+  const pending = (path === "store" ? store.getState() : client).stopProfileTrial("t-unseen");
+  let current = socket;
+  if (path === "reconnect") {
+    socket.close();
+    vi.advanceTimersByTime(500);
+    current = Socket.all[1];
+    current.receive(welcome);
+  }
+  await pending;
+  for (const phase of ["LOADING", "CONTEXT_FILLING", "READY"]) {
+    current.receive(trial("t-unseen", 1, phase));
+    expect(store.getState().activeTrial, phase).toBeNull();
+  }
+  current.receive(trial("other", 1));
+  expect(store.getState().activeTrial).toBeNull();
+  current.receive(trial("next", 2));
+  expect(store.getState().activeTrial?.trial_id).toBe("next");
+});
+
+it("preserves pre-arm warmup through older DISARMED broadcasts until its own generation disarms", () => {
+  const { store, socket } = setup();
+  socket.receive(trial("t1", 1, "LOADING"));
+  expect(store.getState().activeTrial?.runner_state).toBe("LOADING");
+  socket.receive(state("DISARMED"));
+  expect(store.getState().activeTrial?.runner_state).toBe("LOADING");
+  socket.receive(trial("t1", 1, "CONTEXT_FILLING"));
+  expect(store.getState().activeTrial?.runner_state).toBe("CONTEXT_FILLING");
+  socket.receive(trial("t1", 1));
+  expect(store.getState().activeTrial?.runner_state).toBe("READY");
+  socket.receive({ ...state("ARMED_AUTONOMOUS", 4), active_trial_id: "t1", generation_id: 1 });
+  expect(store.getState().activeTrial?.runner_state).toBe("READY");
+  socket.receive(trial("t1", 1));
+  expect(store.getState().activeTrial?.runner_state).toBe("READY");
+  socket.receive({ ...state("DISARMED", 5), generation_id: 1 });
+  expect(store.getState().activeTrial).toBeNull();
+  socket.receive(trial("t1", 1));
+  expect(store.getState().activeTrial).toBeNull();
+});
+
+it("retains the active trial when DISARMED still names a trial", () => {
+  const { store, socket } = setup();
+  socket.receive(trial("t1", 1, "LOADING"));
+  socket.receive({ ...state("DISARMED"), active_trial_id: "t1", generation_id: 1 });
+  expect(store.getState().activeTrial?.runner_state).toBe("LOADING");
+  socket.receive(trial("t1", 1));
+  expect(store.getState().activeTrial?.runner_state).toBe("LOADING");
+});
+
+it.each(["ESTOP_LATCHED", "FAULT_LOCKED"] as const)("closes pre-arm warmup on generation 0 %s", mode => {
+  const { store, socket } = setup();
+  socket.receive(trial("t1", 1, "LOADING"));
+  expect(store.getState().activeTrial?.runner_state).toBe("LOADING");
+  socket.receive(state(mode));
+  expect(store.getState().activeTrial).toBeNull();
+  socket.receive(trial("t1", 1));
+  expect(store.getState().activeTrial).toBeNull();
+  socket.receive(state("DISARMED", 4));
+  socket.receive(trial("other", 1));
+  expect(store.getState().activeTrial).toBeNull();
+  socket.receive(trial("t1", 2));
+  expect(store.getState().activeTrial).toBeNull();
+});
+
 it.each(["ESTOP_LATCHED", "FAULT_LOCKED", "DISARMED"] as const)(
   "invalidates trial identity across %s and a subsequent clear", mode => {
     const { store, socket } = setup();
@@ -255,6 +323,24 @@ it("invalidates statuses first seen while latched even after clear", () => {
   expect(store.getState().activeTrial).toBeNull();
 });
 
+it("remembers terminal trial IDs first reported while latched", () => {
+  const { store, socket } = setup();
+  socket.receive(state("FAULT_LOCKED"));
+  socket.receive(trial("a", 1, "FAILED"));
+  socket.receive(state("DISARMED", 4));
+  socket.receive(trial("a", 2));
+  expect(store.getState().activeTrial).toBeNull();
+});
+
+it("still invalidates pre-arm warmup when manual control takes over", () => {
+  const { store, socket } = setup();
+  socket.receive(trial("a", 1, "LOADING"));
+  socket.receive(state("ARMED_MANUAL"));
+  expect(store.getState().activeTrial).toBeNull();
+  socket.receive(trial("a", 1));
+  expect(store.getState().activeTrial).toBeNull();
+});
+
 it("rejects stale and mismatched statuses without clearing a newer trial", () => {
   const { store, socket } = setup();
   socket.receive(trial("a", 1));
@@ -268,7 +354,9 @@ it("rejects stale and mismatched statuses without clearing a newer trial", () =>
   expect(store.getState().activeTrial?.trial_id).toBe("b");
 });
 
-it.each(["REACHED_GOAL", "FAULT", "STOPPED", "disconnect"])("ignores late READY after %s", end => {
+it.each([
+  "REACHED_GOAL", "FAULT", "STOPPED", "CANCELLED", "FAILED", "FAILED_RECORDING", "disconnect",
+])("ignores late READY after %s", end => {
   const { store, socket } = setup();
   socket.receive(trial("a", 1, "LOADING"));
   expect(store.getState().activeTrial?.trial_id).toBe("a");
