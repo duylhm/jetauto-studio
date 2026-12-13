@@ -1,5 +1,7 @@
 """PC-side lease ownership and fail-closed safety coordination."""
 import asyncio
+from contextlib import asynccontextmanager
+import hmac
 import math
 import time
 import uuid
@@ -23,6 +25,9 @@ class SafetyCoordinator:
         self.settings, self.transport, self.rosbridge, self.app = settings, transport, rosbridge, app
         self.state = SafetyState.DISARMED
         self._last_gate_report = None
+        self._arms_in_flight = 0
+        self._gate_epoch = 0
+        self._gate_stamp_ms = None
         self.disarm_confirmed = True  # No outstanding DISARM request at startup.
         self.control_lease_id = self.lease_owner_client_id = None
         self.session_epoch = 0
@@ -51,13 +56,16 @@ class SafetyCoordinator:
         self._sync()
         return SafetyStateResponse(safety_state=self.state, session_epoch=self.session_epoch,
             config_revision=self.config_revision, lease_owner=self.lease_owner_client_id,
-            control_lease_id=self.control_lease_id, active_trial_id=self.active_trial_id,
+            active_trial_id=self.active_trial_id,
             reason=reason or self.fault_reason, ssh_fallback_used=ssh_fallback_used)
 
     def claim_control(self, client_id):
         if not self.lease_owner_client_id:
             self.lease_owner_client_id = client_id
             self.control_lease_id = 'lease-' + uuid.uuid4().hex
+        return self._lease_payload(client_id)
+
+    def _lease_payload(self, client_id):
         return ControlLeasePayload(client_id=client_id,
             role='controller' if client_id == self.lease_owner_client_id else 'observer',
             control_lease_id=self.control_lease_id if client_id == self.lease_owner_client_id else None,
@@ -72,17 +80,16 @@ class SafetyCoordinator:
                 # The receive loop owns disconnect/revocation, never transfer ownership here.
                 pass
 
-    def _safety_event(self):
+    def _safety_payload(self):
         return dict(type='safety.state', safety_state=self.state,
-            lease_owner_client_id=self.lease_owner_client_id, control_lease_id=self.control_lease_id,
+            lease_owner_client_id=self.lease_owner_client_id, control_lease_id=None,
             session_epoch=self.session_epoch, active_trial_id=self.active_trial_id,
             generation_id=self.generation_id, fault_reason=self.fault_reason,
-            competing_publishers=self.competing_publishers, config_revision=self.config_revision,
-            stamp_ms=int(time.time()*1000))
+            competing_publishers=self.competing_publishers, config_revision=self.config_revision)
 
     async def notify(self):
         self._sync()
-        await self.broadcast(self._safety_event())
+        await self.broadcast(dict(self._safety_payload(), stamp_ms=int(time.time()*1000)))
 
     async def register_client(self, client_id, ws):
         async with self._registration:
@@ -96,10 +103,17 @@ class SafetyCoordinator:
             payload = self.claim_control(client_id)
             try:
                 async with asyncio.timeout(2):
-                    await ws.send_json({'type': 'session.welcome', **payload.model_dump(mode='json')})
-                    await ws.send_json(self._safety_event())
-                self.clients[client_id] = ws
-                return True
+                    while True:
+                        state = self._safety_payload()
+                        await ws.send_json({'type': 'session.welcome', **payload.model_dump(mode='json')})
+                        await ws.send_json(dict(state, stamp_ms=int(time.time()*1000)))
+                        # No await between reconciliation and joining broadcasts.
+                        # Re-read ownership without claiming a newly vacant lease.
+                        current = self._lease_payload(client_id)
+                        if payload == current and state == self._safety_payload():
+                            self.clients[client_id] = ws
+                            return True
+                        payload = current
             except (Exception, asyncio.CancelledError):
                 await self.release_control(client_id)
                 raise
@@ -163,17 +177,36 @@ class SafetyCoordinator:
     def robot_reported_state(self):
         return self._last_gate_report['state'] if self._last_gate_report else None
 
+    def _record_fault(self, reason):
+        cause = str(reason or 'unknown').strip().casefold()
+        self._active_faults.add(cause)
+        # The runner and the gate may report the same fault at different
+        # times. Recovery must follow the most recent report from either.
+        if cause in CAMERA_FRESHNESS_FAULTS:
+            self.rosbridge.mark_camera_fault()
+
     def _record_robot_state(self, data):
         remote = SafetyState(data['state'])
+        # The gate retains its last arm epoch on stop. The PC independently
+        # increments session_epoch on invalidation, so it isn't an ack floor.
+        epoch, stamp = data.get('session_epoch'), data.get('stamp_ms')
+        ordered = type(epoch) is int and epoch >= self._gate_epoch and (
+            epoch > self._gate_epoch or self._gate_stamp_ms is None
+            or (type(stamp) is int and stamp > self._gate_stamp_ms))
+        if ordered:
+            self._gate_epoch = epoch
+            self._gate_stamp_ms = stamp if type(stamp) is int else None
+        elif remote == SafetyState.DISARMED:
+            return
         self._last_gate_report = dict(data)
-        self.disarm_confirmed = remote not in ARMED
-        self.session_epoch = max(self.session_epoch, int(data.get('session_epoch', 0)))
+        self.disarm_confirmed = ordered and remote not in ARMED
+        self.session_epoch = max(self.session_epoch, self._gate_epoch)
         self.config_revision = max(self.config_revision, int(data.get('config_revision', 1)))
         self.competing_publishers = data.get('competing_publishers', [])
         if remote in LATCHES:
             self._safety_revision += 1
             if remote == SafetyState.FAULT_LOCKED:
-                self._active_faults.add(str(data.get('fault_reason') or 'unknown').strip().casefold())
+                self._record_fault(data.get('fault_reason'))
             if self.state != SafetyState.ESTOP_LATCHED:
                 self.state = remote
                 self.fault_reason = data.get('fault_reason')
@@ -193,7 +226,7 @@ class SafetyCoordinator:
             # latched. Retain this independent evidence for the clear guard.
             self._safety_revision += 1
             reason = data.get('reason') or data.get('message') or 'unknown'
-            self._active_faults.add(str(reason).strip().casefold())
+            self._record_fault(reason)
         await self.broadcast(dict(type='trial.status', trial_id=data.get('trial_id', ''),
             profile_id=data.get('profile_id', ''), runner_state=data.get('runner_state', data.get('state', 'FAULT')),
             generation_id=data.get('generation_id', 0), close_hits=data.get('close_hits', 0),
@@ -204,31 +237,63 @@ class SafetyCoordinator:
         if not self.control_lease_id or client_id != self.lease_owner_client_id:
             raise HTTPException(409, 'Active control lease required')
 
+    def require_control_lease(self, client_id, proof):
+        self._require_owner(client_id)
+        if not isinstance(proof, str) or not hmac.compare_digest(proof.encode(), self.control_lease_id.encode()):
+            raise HTTPException(409, 'Active control lease required')
+
+    @asynccontextmanager
+    async def _arm_transition(self):
+        self._arms_in_flight += 1
+        try:
+            async with self._transition:
+                yield
+        finally:
+            self._arms_in_flight -= 1
+
+    def _issuing_arm(self, epoch):
+        # Even a timeout can mean the gate applied the command.
+        self.disarm_confirmed = False
+        self._gate_epoch = epoch
+        self._gate_stamp_ms = None
+
     async def arm_manual(self, client_id):
         self._require_owner(client_id)
         if self.state != SafetyState.DISARMED or not self.rosbridge.is_connected or not self.transport.is_connected:
             raise HTTPException(409, 'Connected DISARMED robot required')
         epoch, lease = self.session_epoch, self.control_lease_id
-        try:
-            publishers = await self.rosbridge.query_cmd_vel_publishers()
-        except Exception as exc:
-            raise HTTPException(409, 'Publisher audit unavailable') from exc
-        self.competing_publishers = [p for p in publishers if p != '/JETAUTO_SAFETY_GATE']
-        if self.competing_publishers:
-            raise HTTPException(409, detail={'detail': 'Competing actuator publishers',
-                                           'offending_publishers': self.competing_publishers})
-        async with self._transition:
-            self._require_owner(client_id)
-            if self.state != SafetyState.DISARMED or epoch != self.session_epoch or lease != self.control_lease_id:
+        async with self._arm_transition():
+            try:
+                publishers = await self.rosbridge.query_cmd_vel_publishers()
+            except Exception as exc:
+                raise HTTPException(409, 'Publisher audit unavailable') from exc
+            self.competing_publishers = [p for p in publishers if p != '/JETAUTO_SAFETY_GATE']
+            if self.competing_publishers:
+                raise HTTPException(409, detail={'detail': 'Competing actuator publishers',
+                                               'offending_publishers': self.competing_publishers})
+            self.require_control_lease(client_id, lease)
+            if self.state != SafetyState.DISARMED or epoch != self.session_epoch:
                 raise HTTPException(409, 'Safety state changed during audit')
             self.session_epoch += 1
             self.last_seq = -1
             arm_epoch = self.session_epoch
-            await self._command('ARM_MANUAL', SafetyState.ARMED_MANUAL, session_epoch=arm_epoch, lease_id=lease)
-            if self.state != SafetyState.DISARMED or lease != self.control_lease_id or arm_epoch != self.session_epoch:
+
+            def issue_arm():
+                # DISARM and E-STOP bypass the ROS command lock while queued.
+                self.require_control_lease(client_id, lease)
+                if (self.state != SafetyState.DISARMED or self.session_epoch != arm_epoch
+                        or not self.transport.is_connected or not self.rosbridge.is_connected):
+                    raise HTTPException(409, 'Arming interrupted')
+                self._issuing_arm(arm_epoch)
+
+            await self._command('ARM_MANUAL', SafetyState.ARMED_MANUAL, before_send=issue_arm,
+                                session_epoch=arm_epoch, lease_id=lease)
+            if (self.disarm_confirmed or self.state != SafetyState.DISARMED
+                    or lease != self.control_lease_id or arm_epoch != self.session_epoch):
                 raise HTTPException(409, 'Arming interrupted')
             self.state = SafetyState.ARMED_MANUAL
         await self.notify()
+        self.require_control_lease(client_id, lease)
         return self.arm_response()
 
     def arm_response(self):
@@ -318,14 +383,15 @@ class SafetyCoordinator:
     def set_autonomous_armed(self, trial_id, generation_id):
         if self.state != SafetyState.DISARMED:
             raise HTTPException(409, 'DISARMED required')
+        self.disarm_confirmed = False
         self.state = SafetyState.ARMED_AUTONOMOUS
         self.active_trial_id, self.generation_id = trial_id, generation_id
         self._sync()
 
     async def manual_override(self, client_id, control_lease_id):
-        async with self._transition:
-            self._require_owner(client_id)
-            if self.state != SafetyState.ARMED_AUTONOMOUS or control_lease_id != self.control_lease_id:
+        async with self._arm_transition():
+            self.require_control_lease(client_id, control_lease_id)
+            if self.state != SafetyState.ARMED_AUTONOMOUS:
                 raise HTTPException(409, 'Active autonomous trial and control lease required')
             trial, revision = self.active_trial_id, self._safety_revision
             epoch = self.session_epoch + 1
@@ -336,6 +402,10 @@ class SafetyCoordinator:
                         or self.state != SafetyState.ARMED_AUTONOMOUS or control_lease_id != self.control_lease_id
                         or not self.transport.is_connected or not self.rosbridge.is_connected):
                     raise HTTPException(409, 'Handover interrupted')
+
+            def issue_override():
+                check_handover()
+                self._issuing_arm(epoch)
 
             async def cancel_trial():
                 result = await self.transport.run_supervisor_cmd(
@@ -351,7 +421,7 @@ class SafetyCoordinator:
                 # No local teleop is authorized while cancellation is pending.
                 async with asyncio.timeout(3), asyncio.TaskGroup() as group:
                     group.create_task(self._command('MANUAL_OVERRIDE', SafetyState.ARMED_MANUAL,
-                        before_send=check_handover, session_epoch=epoch, lease_id=control_lease_id))
+                        before_send=issue_override, session_epoch=epoch, lease_id=control_lease_id))
                     group.create_task(cancel_trial())
                 check_handover()
                 latest = self._last_gate_report
@@ -367,10 +437,11 @@ class SafetyCoordinator:
             self.active_trial_id = None
             self.state = SafetyState.ARMED_MANUAL
         await self.notify()
+        self.require_control_lease(client_id, control_lease_id)
         return self.arm_response()
 
     def assert_can_restart_ros(self):
-        if self.state in ARMED or self.robot_reported_state in ARMED or not self.disarm_confirmed:
+        if self._arms_in_flight or self.state in ARMED or self.robot_reported_state in ARMED or not self.disarm_confirmed:
             raise HTTPException(409, 'Cannot restart ROS while armed or disarm unconfirmed')
 
     def check_gpu_admission(self, metrics):

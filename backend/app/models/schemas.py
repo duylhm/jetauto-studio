@@ -116,10 +116,12 @@ class ClearLatchRequest(BaseModel):
     client_id: str
     keys_idle: bool
     confirm_clear: bool
+    control_lease_id: str | None = Field(default=None, repr=False)
 
 
 class ArmManualRequest(BaseModel):
     client_id: str
+    control_lease_id: str | None = Field(default=None, repr=False)
 
 
 class ArmManualResponse(BaseModel):

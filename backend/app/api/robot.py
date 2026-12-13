@@ -51,6 +51,8 @@ async def robot_status(request: Request):
              responses={409: {'model': ErrorResponse}})
 async def restart_ros(request: Request, body: RestartRosRequest | None = None):
     coord = request.app.state.safety_coordinator
+    # Reject an in-flight arm immediately, then recheck after any lock wait.
+    coord.assert_can_restart_ros()
     async with coord._transition:
         coord.assert_can_restart_ros()
         service = (body or RestartRosRequest()).service_name

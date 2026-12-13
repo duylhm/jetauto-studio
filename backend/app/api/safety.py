@@ -15,13 +15,17 @@ async def estop(request: Request, body: EstopRequest | None = None):
 @router.post('/clear', operation_id='clearSafetyLatch', response_model=SafetyStateResponse,
              responses={409: {'model': ErrorResponse}})
 async def clear(body: ClearLatchRequest, request: Request):
-    return await request.app.state.safety_coordinator.clear_latch(**body.model_dump())
+    coord = request.app.state.safety_coordinator
+    coord.require_control_lease(body.client_id, body.control_lease_id)
+    return await coord.clear_latch(body.client_id, body.keys_idle, body.confirm_clear)
 
 
 @router.post('/arm-manual', operation_id='armManualTeleop', response_model=ArmManualResponse,
              responses={409: {'model': ErrorResponse}})
 async def arm_manual(body: ArmManualRequest, request: Request):
-    return await request.app.state.safety_coordinator.arm_manual(body.client_id)
+    coord = request.app.state.safety_coordinator
+    coord.require_control_lease(body.client_id, body.control_lease_id)
+    return await coord.arm_manual(body.client_id)
 
 
 @router.post('/disarm', operation_id='disarmSafety', response_model=SafetyStateResponse)

@@ -30,6 +30,8 @@ class RosbridgeClient:
         self._last_fresh = None
         self._last_stamp = None
         self._stagnant = False
+        self._fault_latched_mono = None
+        self._fault_latched_wall = None
         self.frame_count = 0
         self._telemetry = {'odom': None, 'scan': None, 'waypoint': None,
                            'extrinsics': {'dx': 0.0, 'dy': 0.0, 'yaw_offset_rad': 0.0}}
@@ -148,6 +150,15 @@ class RosbridgeClient:
                     await self._state_changed.wait()
             return await asyncio.wait_for(wait(), timeout)
 
+    def mark_camera_fault(self):
+        # Start a new rate window, retaining the last accepted capture stamp
+        # so buffered or repeated headers cannot count towards recovery.
+        self._fault_latched_mono = self._clock()
+        self._fault_latched_wall = self._wall_clock()
+        self._arrivals.clear()
+        self._stamps.clear()
+        self._last_fresh = None
+
     def get_camera_health(self):
         if self._last_fresh is None:
             return TopicHealthStatus(topic=CAMERA, hz=0.0, age_sec=1e9, status='fault')
@@ -183,6 +194,9 @@ class RosbridgeClient:
         # ROS header.stamp uses wall time. Carry the delay at receipt forward
         # on the monotonic clock so later wall-clock jumps cannot refresh it.
         arrival = self._clock()
+        if self._fault_latched_mono is not None and (
+                arrival <= self._fault_latched_mono or stamp <= self._fault_latched_wall):
+            return
         delay = self._wall_clock() - stamp
         if not math.isfinite(delay) or delay < -.05:
             return

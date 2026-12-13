@@ -188,6 +188,9 @@ class FakeRosbridge:
     def get_camera_health(self) -> TopicHealthStatus | None:
         return self.camera_health_snapshot if self.is_connected else None
 
+    def mark_camera_fault(self):
+        self.camera_health_snapshot = None
+
 
 def test_observer_disconnect_preserves_controller_while_controller_disconnect_disarms(tmp_path: Path):
     transport = FakeTransport(connected=True)
@@ -211,7 +214,7 @@ def test_observer_disconnect_preserves_controller_while_controller_disconnect_di
 
             arm_resp = client.post(
                 "/api/safety/arm-manual",
-                json={"client_id": "tab-ctrl"},
+                json={"client_id": "tab-ctrl", "control_lease_id": lease_id},
                 headers=AUTH_HEADERS,
             )
             assert arm_resp.status_code == 200
@@ -326,6 +329,8 @@ async def test_reconnect_forces_disarmed_from_armed_but_preserves_latches(tmp_pa
     await coord.on_reconnect(robot_state={"state": "DISARMED"})
     assert coord.state == SafetyState.ESTOP_LATCHED
 
+    rosbridge.camera_health_snapshot = TopicHealthStatus(
+        topic="/astra_cam/rgb/camera_info", hz=25, age_sec=0.04, status="healthy")
     cleared = await coord.clear_latch(client_id="tab-1", keys_idle=True, confirm_clear=True)
     assert cleared.safety_state == SafetyState.DISARMED
 
@@ -357,6 +362,7 @@ async def test_restart_ros_returns_409_while_armed_and_200_when_disarmed_or_latc
 
         # 200 when ESTOP_LATCHED
         await coord.trigger_estop(reason="operator_estop")
+        await coord.on_robot_state({"state": "ESTOP_LATCHED", "session_epoch": coord.session_epoch})
         ok_estop = await client.post("/api/robot/restart-ros", headers=AUTH_HEADERS)
         assert ok_estop.status_code == 200
         assert ok_estop.json()["safety_state"] == "ESTOP_LATCHED"
@@ -405,7 +411,7 @@ async def test_estop_latches_forwards_to_rosbridge_and_falls_back_to_ssh(tmp_pat
     coord: SafetyCoordinator = app.state.safety_coordinator
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000") as client:
-        coord.claim_control("tab-1")
+        lease = coord.claim_control("tab-1").control_lease_id
         await coord.arm_manual("tab-1")
 
         # 1. Rosbridge connected -> E-STOP forwarded over rosbridge, no SSH fallback needed
@@ -427,14 +433,14 @@ async def test_estop_latches_forwards_to_rosbridge_and_falls_back_to_ssh(tmp_pat
         # Clear latch rejects held keys or unconfirmed clear
         r_held = await client.post(
             "/api/safety/clear",
-            json={"client_id": "tab-1", "keys_idle": False, "confirm_clear": True},
+            json={"client_id": "tab-1", "control_lease_id": lease, "keys_idle": False, "confirm_clear": True},
             headers=AUTH_HEADERS,
         )
         assert r_held.status_code == 409
 
         r_clear = await client.post(
             "/api/safety/clear",
-            json={"client_id": "tab-1", "keys_idle": True, "confirm_clear": True},
+            json={"client_id": "tab-1", "control_lease_id": lease, "keys_idle": True, "confirm_clear": True},
             headers=AUTH_HEADERS,
         )
         assert r_clear.status_code == 200
@@ -492,11 +498,11 @@ async def test_arm_manual_competing_publishers_connect_status_and_disconnect(tmp
             assert r_no_lease.status_code == 409
 
             # Claim lease, but competing cmd_vel publisher present -> 409 with offending_publishers
-            app.state.safety_coordinator.claim_control("tab-1")
+            lease = app.state.safety_coordinator.claim_control("tab-1").control_lease_id
             rosbridge.competing_publishers = ["/hiwonder_app_node"]
             r_competing = await client.post(
                 "/api/safety/arm-manual",
-                json={"client_id": "tab-1"},
+                json={"client_id": "tab-1", "control_lease_id": lease},
                 headers=AUTH_HEADERS,
             )
             assert r_competing.status_code == 409
@@ -507,7 +513,7 @@ async def test_arm_manual_competing_publishers_connect_status_and_disconnect(tmp
             rosbridge.competing_publishers = ["/JETAUTO_SAFETY_GATE"]
             r_armed = await client.post(
                 "/api/safety/arm-manual",
-                json={"client_id": "tab-1"},
+                json={"client_id": "tab-1", "control_lease_id": lease},
                 headers=AUTH_HEADERS,
             )
             assert r_armed.status_code == 200
@@ -1101,7 +1107,7 @@ async def test_restart_blocks_unconfirmed_disarm_and_remote_armed_state(tmp_path
                            headers=AUTH_HEADERS) as client:
         assert (await client.post("/api/robot/restart-ros")).status_code == 409
         assert not transport.restarted_services
-        await coord.on_robot_state({"state": "DISARMED"})
+        await coord.on_robot_state({"state": "DISARMED", "session_epoch": coord.session_epoch - 1})
         assert (await client.post("/api/robot/restart-ros")).status_code == 200
         await coord.on_robot_state({"state": "ARMED_AUTONOMOUS"})
         assert (await client.post("/api/robot/restart-ros")).status_code == 409
@@ -1116,7 +1122,7 @@ async def test_clear_rejects_observer_or_unverified_fault_despite_healthy_camera
     ros = FakeRosbridge()
     app = create_app(settings_for(tmp_path), transport=FakeTransport(), rosbridge=ros)
     coord = app.state.safety_coordinator
-    coord.claim_control("owner")
+    lease = coord.claim_control("owner").control_lease_id
     coord.claim_control("observer")
     if reason is not None:
         await coord.on_robot_state({"state": "FAULT_LOCKED", "fault_reason": reason})
@@ -1126,7 +1132,7 @@ async def test_clear_rejects_observer_or_unverified_fault_despite_healthy_camera
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000",
                            headers=AUTH_HEADERS) as client:
         response = await client.post("/api/safety/clear", json={
-            "client_id": caller, "keys_idle": True, "confirm_clear": True})
+            "client_id": caller, "control_lease_id": lease, "keys_idle": True, "confirm_clear": True})
         assert response.status_code == 409
     assert not any(cmd["command"] == "CLEAR_LATCH" for cmd in ros.safety_cmds)
 
@@ -1340,3 +1346,278 @@ async def test_gate_ack_superseded_during_trial_cancel_cannot_authorize_teleop(t
     assert rejected.value.status_code == 409
     assert coord.state == "DISARMED"
     assert ros.safety_cmds[-1]["command"] == "DISARM"
+
+
+@pytest.mark.parametrize("snapshot", ["older_epoch", "missing_epoch", "older_stamp"])
+async def test_stale_disarmed_report_cannot_unlock_restart_after_lost_disarm(tmp_path, snapshot):
+    gate, ros, transport = SafetyGateCore(), FakeRosbridge(), FakeTransport()
+    app = create_app(settings_for(tmp_path), transport=transport, rosbridge=ros)
+    coord = app.state.safety_coordinator
+    lease = coord.claim_control("owner").control_lease_id
+    stale = gate.snapshot()
+    arm = await coord.arm_manual("owner")
+    assert gate.arm_manual(arm.session_epoch, lease, [])[0]
+    await coord.on_robot_state(dict(gate.snapshot(), stamp_ms=200))
+    ros.is_connected = False
+    await coord.disarm()
+    ros.is_connected = True
+    if snapshot == "missing_epoch":
+        del stale["session_epoch"]
+    elif snapshot == "older_stamp":
+        stale.update(session_epoch=arm.session_epoch, stamp_ms=199)
+    await coord.on_robot_state(stale)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+                           headers=AUTH_HEADERS) as client:
+        assert gate.state == "ARMED_MANUAL"
+        assert (await client.post("/api/robot/restart-ros")).status_code == 409
+        assert not transport.restarted_services
+        gate.soft_stop()
+        await coord.on_robot_state(dict(gate.snapshot(), stamp_ms=201))
+        assert (await client.post("/api/robot/restart-ros")).status_code == 200
+
+
+@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize("during", [False, True])
+async def test_restart_refused_during_command_and_after_lost_gate_ack(tmp_path, override, during):
+    gate, ros, transport = SafetyGateCore(), FakeRosbridge(), FakeTransport()
+    app = create_app(settings_for(tmp_path), transport=transport, rosbridge=ros)
+    coord = app.state.safety_coordinator
+    lease = coord.claim_control("owner").control_lease_id
+    stale = gate.snapshot()
+    applied, lose_ack = asyncio.Event(), asyncio.Event()
+
+    async def deliver(command, expected_state, before_send=None, **fields):
+        if before_send:
+            before_send()
+        if command == "MANUAL_OVERRIDE":
+            assert gate.manual_override(**fields)[0]
+        else:
+            assert gate.arm_manual(active_cmd_vel_publishers=[], **fields)[0]
+        applied.set()
+        await lose_ack.wait()
+        raise TimeoutError()
+
+    ros.command_and_wait = deliver
+    if override:
+        assert gate.arm_autonomous("trial", 1, True, True, [])[0]
+        coord.set_autonomous_armed("trial", 1)
+        operation = coord.manual_override("owner", lease)
+    else:
+        operation = coord.arm_manual("owner")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+                           headers=AUTH_HEADERS) as client:
+        pending = asyncio.create_task(operation)
+        try:
+            await asyncio.wait_for(applied.wait(), 1)
+            assert gate.state == "ARMED_MANUAL"
+            if during:
+                result = await asyncio.wait_for(client.post("/api/robot/restart-ros"), .5)
+                assert result.status_code == 409
+        finally:
+            lose_ack.set()
+            with pytest.raises(HTTPException):
+                await pending
+        assert (await client.post("/api/robot/restart-ros")).status_code == 409
+        await coord.on_robot_state(stale)
+        assert (await client.post("/api/robot/restart-ros")).status_code == 409
+        assert gate.state == "ARMED_MANUAL" and not transport.restarted_services
+        gate.soft_stop()
+        await coord.on_robot_state(gate.snapshot())
+        assert (await client.post("/api/robot/restart-ros")).status_code == 200
+
+
+async def test_restart_rejected_during_publisher_audit(tmp_path):
+    ros = FakeRosbridge()
+    app = create_app(settings_for(tmp_path), transport=FakeTransport(), rosbridge=ros)
+    coord = app.state.safety_coordinator
+    coord.claim_control("owner")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+                           headers=AUTH_HEADERS) as client:
+        responses = []
+
+        async def audit():
+            responses.append(await asyncio.wait_for(client.post("/api/robot/restart-ros"), .5))
+            return []
+
+        ros.query_cmd_vel_publishers = audit
+        await coord.arm_manual("owner")
+        assert responses[0].status_code == 409
+
+
+@pytest.mark.parametrize("source", ["gate", "runner", "runner_then_gate"])
+async def test_camera_clear_needs_advancing_post_fault_captures_and_receipts(tmp_path, source):
+    now = [100.]
+    ros = RosbridgeClient(clock_fn=lambda: now[0], wall_clock_fn=lambda: now[0])
+    ros.is_connected = True
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), ros)
+    coord.claim_control("owner")
+    ros.command_and_wait = FakeRosbridge().command_and_wait
+
+    def frame(arrival_ms, stamp_ms):
+        now[0] = 100 + arrival_ms / 1000
+        ros._observe_camera({"header": {"stamp": {"secs": 100, "nsecs": stamp_ms * 1_000_000}}})
+
+    async def blocked():
+        with pytest.raises(HTTPException) as rejected:
+            await coord.clear_latch("owner", True, True)
+        assert rejected.value.status_code == 409
+
+    reason = "camera has no observations"
+    if source == "runner_then_gate":
+        await coord.on_runner_status({"state": "FAULT", "reason": reason})
+    for t in range(0, 200, 40):
+        frame(t, t)
+    assert ros.get_camera_health().status == "healthy"
+    now[0] = 100.2
+    if source != "runner":
+        await coord.on_robot_state({"state": "FAULT_LOCKED", "fault_reason": reason})
+    else:
+        await coord.on_robot_state({"state": "ESTOP_LATCHED"})
+        await coord.on_runner_status({"state": "FAULT", "reason": reason})
+    await blocked()  # No post-fault observations.
+    frame(220, 180)
+    frame(240, 200)
+    await blocked()  # Buffered captures from before or exactly at the fault.
+    frame(280, 280)
+    await blocked()  # One valid frame cannot establish a rate.
+    frame(320, 280)
+    await blocked()
+    frame(480, 480)
+    assert (await coord.clear_latch("owner", True, True)).safety_state == "DISARMED"
+
+
+@pytest.mark.parametrize("action", ["clear", "arm-manual"])
+def test_public_ws_owner_id_cannot_authorize_rest_or_ws_mutation(tmp_path, action):
+    app = create_app(settings_for(tmp_path), transport=FakeTransport(), rosbridge=FakeRosbridge())
+    headers = {"Origin": AUTH_HEADERS["Origin"], "Host": "127.0.0.1:8000"}
+    with TestClient(app, base_url="http://127.0.0.1:8000", headers=AUTH_HEADERS) as client:
+        with (client.websocket_connect("/ws?client_id=owner&token=secret-tok", headers=headers) as owner,
+              client.websocket_connect("/ws?client_id=observer&token=secret-tok", headers=headers) as observer):
+            lease = owner.receive_json()["control_lease_id"]
+            assert lease
+            assert observer.receive_json()["control_lease_id"] is None
+            public_id = observer.receive_json()["lease_owner_client_id"]
+            assert public_id == "owner"
+            payload = {"client_id": public_id}
+            if action == "clear":
+                client.post("/api/safety/estop")
+                assert observer.receive_json()["safety_state"] == "ESTOP_LATCHED"
+                payload.update(keys_idle=True, confirm_clear=True)
+                observer.send_json({"type": "safety.clear", **payload})
+                assert observer.receive_json()["type"] == "error"
+                assert app.state.safety_coordinator.state == "ESTOP_LATCHED"
+            url = "/api/safety/" + action
+            assert client.post(url, json=payload).status_code == 409
+            assert client.post(url, json=dict(payload, control_lease_id="fake")).status_code == 409
+            result = client.post(url, json=dict(payload, control_lease_id=lease))
+            assert result.status_code == 200
+            assert result.json()["control_lease_id"] == (lease if action == "arm-manual" else None)
+
+
+def test_public_rest_and_observer_frames_never_expose_control_lease(tmp_path):
+    app = create_app(settings_for(tmp_path), transport=FakeTransport(), rosbridge=FakeRosbridge())
+    headers = {"Origin": AUTH_HEADERS["Origin"], "Host": "127.0.0.1:8000"}
+    with TestClient(app, base_url="http://127.0.0.1:8000", headers=AUTH_HEADERS) as client:
+        with (client.websocket_connect("/ws?client_id=owner&token=secret-tok", headers=headers) as owner,
+              client.websocket_connect("/ws?client_id=observer&token=secret-tok", headers=headers) as observer):
+            lease = owner.receive_json()["control_lease_id"]
+            assert lease
+            public = [observer.receive_json(), observer.receive_json(), client.get("/api/robot/status").json()]
+            for action in ("estop", "disarm"):
+                public.append(client.post("/api/safety/" + action).json())
+                public.append(observer.receive_json())
+            assert all(lease not in json.dumps(packet) for packet in public)
+
+
+async def test_arm_response_cannot_return_replacement_lease_during_notify(tmp_path):
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), FakeRosbridge())
+    original = coord.claim_control("owner").control_lease_id
+
+    async def rotate(event):
+        if event["safety_state"] == "ARMED_MANUAL":
+            await coord.release_control("owner")
+            coord.claim_control("replacement")
+
+    coord.broadcast = rotate
+    with pytest.raises(HTTPException) as conflict:
+        await coord.arm_manual("owner")
+    assert conflict.value.status_code == 409
+    assert coord.control_lease_id != original
+
+
+async def test_joining_observer_reconciles_estop_during_initial_state_send(tmp_path):
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), FakeRosbridge())
+    await coord.register_client("controller", Tab())
+    await coord.arm_manual("controller")
+
+    class JoiningObserver(Tab):
+        async def send_json(self, event):
+            if len(self.frames) == 1:
+                assert event["safety_state"] == "ARMED_MANUAL"
+                await coord.trigger_estop()
+            await super().send_json(event)
+
+    observer = JoiningObserver()
+    assert await coord.register_client("observer", observer)
+    assert observer.frames[-1]["type"] == "safety.state"
+    assert observer.frames[-1]["safety_state"] == "ESTOP_LATCHED"
+
+
+@pytest.mark.parametrize("fail_at", [None, 3])
+async def test_observer_welcome_reconciles_owner_loss_without_claiming_lease(tmp_path, fail_at):
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), FakeRosbridge())
+    controller = Tab()
+    await coord.register_client("controller", controller)
+
+    class Observer(Tab):
+        async def send_json(self, event):
+            await super().send_json(event)
+            if len(self.frames) == 1:
+                await coord.disconnect_client("controller", controller)
+
+    observer = Observer(fail_at)
+    if fail_at:
+        with pytest.raises(ConnectionError):
+            await coord.register_client("observer", observer)
+        assert not coord.clients
+    else:
+        assert await coord.register_client("observer", observer)
+        welcome, state = observer.frames[-2:]
+        assert welcome["type"] == "session.welcome" and welcome["role"] == "observer"
+        assert welcome["lease_owner_client_id"] is state["lease_owner_client_id"] is None
+    assert coord.control_lease_id is None
+
+
+async def test_queued_arm_cannot_rearm_gate_after_controller_disconnect(tmp_path):
+    ros, gate = RosbridgeClient(), SafetyGateCore()
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), ros)
+    ros.is_connected = True
+    coord.claim_control("owner")
+    audited = asyncio.Event()
+
+    async def audit():
+        audited.set()
+        return []
+
+    async def deliver(command, **fields):
+        if command == "DISARM":
+            gate.soft_stop()
+        elif command == "ARM_MANUAL":
+            assert gate.arm_manual(active_cmd_vel_publishers=[], **fields)[0]
+        ros.latest_robot_safety_state = gate.snapshot()
+        ros._state_version += 1
+        ros._state_changed.set()
+        await coord.on_robot_state(gate.snapshot())
+
+    ros.query_cmd_vel_publishers = audit
+    ros.publish_safety_cmd = deliver
+    ros.publish_teleop = FakeRosbridge().publish_teleop
+    async with ros._command_lock:
+        pending = asyncio.create_task(coord.arm_manual("owner"))
+        await asyncio.wait_for(audited.wait(), 1)
+        await coord.release_control("owner")
+    with pytest.raises(HTTPException) as rejected:
+        await pending
+    assert rejected.value.status_code == 409
+    assert gate.state == "DISARMED"
+    coord.assert_can_restart_ros()
