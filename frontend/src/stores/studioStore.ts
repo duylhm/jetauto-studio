@@ -72,9 +72,16 @@ function createTrialTracker() {
     return activeTrial;
   }
 
+  function retireClosedTrial(activeTrial: StudioStore["activeTrial"], generation: number, trialId: string) {
+    const ownedByOtherInSameGen =
+      (generation === highestObservedGenerationId && openId !== null && openId !== trialId)
+      || (activeTrial !== null && activeTrial.generation_id === generation && activeTrial.trial_id !== trialId);
+    return closeTrials(activeTrial, ownedByOtherInSameGen ? generation - 1 : generation, trialId);
+  }
+
   function openTrial(activeTrial: StudioStore["activeTrial"], generation: number, trialId: string,
     status?: C.TrialStatusFrame) {
-    if (closedTrialIds.has(trialId)) return activeTrial?.trial_id === trialId ? null : activeTrial;
+    if (closedTrialIds.has(trialId)) return retireClosedTrial(activeTrial, generation, trialId);
     // A replacement in the same generation retires only the previous ID.
     const replacedId = activeTrial && activeTrial.trial_id !== trialId ? activeTrial.trial_id : undefined;
     const current = closeTrials(activeTrial, generation - 1, replacedId);
@@ -91,10 +98,7 @@ function createTrialTracker() {
     if (!trial_id) return activeTrial;
     // A late status can reveal the generation of a trial already stopped via REST.
     if (terminalRunnerStates.has(runner_state) || closedTrialIds.has(trial_id)) {
-      const ownedByOtherInSameGen =
-        (generation_id === highestObservedGenerationId && openId !== null && openId !== trial_id)
-        || (activeTrial !== null && activeTrial.generation_id === generation_id && activeTrial.trial_id !== trial_id);
-      return closeTrials(activeTrial, ownedByOtherInSameGen ? generation_id - 1 : generation_id, trial_id);
+      return retireClosedTrial(activeTrial, generation_id, trial_id);
     }
     if (generation_id <= closedThroughGenerationId || generation_id < highestObservedGenerationId
       || (activeTrial && generation_id < activeTrial.generation_id)) return activeTrial;
@@ -133,7 +137,8 @@ function createTrialTracker() {
     if (!active_trial_id) return invalidateAll(activeTrial, generation_id);
     if (!Number.isSafeInteger(generation_id) || generation_id < highestObservedGenerationId
       || generation_id <= closedThroughGenerationId) return activeTrial;
-    highestObservedGenerationId = generation_id;
+    if (generation_id > highestObservedGenerationId) openId = null;
+    highestObservedGenerationId = Math.max(highestObservedGenerationId, generation_id);
     return openTrial(activeTrial, generation_id, active_trial_id);
   };
 }

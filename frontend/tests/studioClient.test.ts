@@ -219,6 +219,28 @@ it.each(["client", "store", "reconnect"])("remembers a REST stop before the firs
   expect(store.getState().activeTrial?.trial_id).toBe("next");
 });
 
+it.each(["without", "with"])(
+  "closes generation 2 when safety names REST-stopped B %s an open generation 1 trial", async prior => {
+    const { store, socket } = setup();
+    if (prior === "with") {
+      socket.receive({ ...state("ARMED_AUTONOMOUS"), active_trial_id: "A", generation_id: 1 });
+    }
+    vi.stubGlobal("fetch", async () => Response.json({ trial_id: "B", stopped: true, safety_state: "DISARMED" }));
+    await store.getState().stopProfileTrial("B");
+    expect(store.getState().activeTrial).toBeNull();
+    socket.receive({ ...state("ARMED_AUTONOMOUS"), active_trial_id: "B", generation_id: 2 });
+    expect(store.getState().activeTrial).toBeNull();
+    socket.receive(trial("C", 2, "READY"));
+    expect(store.getState().activeTrial).toBeNull();
+    socket.receive(trial("B", 2, "STOPPED"));
+    expect(store.getState().activeTrial).toBeNull();
+    // A stale open ID can mask a missing generation closure by filtering C's first status.
+    socket.receive({ ...state("ARMED_AUTONOMOUS"), active_trial_id: "C", generation_id: 2 });
+    socket.receive(trial("C", 2, "READY"));
+    expect(store.getState().activeTrial).toBeNull();
+  },
+);
+
 it("preserves pre-arm warmup through older DISARMED broadcasts until its own generation disarms", () => {
   const { store, socket } = setup();
   socket.receive(trial("t1", 1, "LOADING"));
