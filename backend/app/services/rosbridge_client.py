@@ -15,6 +15,20 @@ CAMERA = '/astra_cam/rgb/camera_info'
 PREFIX = '/jetauto_studio/'
 
 
+def robot_stamp(data):
+    """Return robot time in seconds. The Melodic gate publishes stamp_ms."""
+    for key in ('stamp_ms', 'timestamp', 'stamp'):
+        value = data.get(key)
+        if isinstance(value, dict):
+            secs, nsecs = value.get('secs'), value.get('nsecs', 0)
+            if type(secs) is not int or type(nsecs) is not int or not 0 <= nsecs < 1_000_000_000:
+                continue
+            value = secs + nsecs / 1e9
+        if type(value) in (int, float) and value > 0 and math.isfinite(value):
+            return value / 1000 if key == 'stamp_ms' else value
+    return None
+
+
 class RosbridgeClient:
     def __init__(self, clock_fn=time.monotonic, wall_clock_fn=time.time):
         self._clock = clock_fn
@@ -30,8 +44,8 @@ class RosbridgeClient:
         self._last_fresh = None
         self._last_stamp = None
         self._stagnant = False
-        self._fault_latched_mono = None
-        self._fault_latched_wall = None
+        self._fault_pc_mono = None
+        self._fault_robot_stamp = 0.0
         self.frame_count = 0
         self._telemetry = {'odom': None, 'scan': None, 'waypoint': None,
                            'extrinsics': {'dx': 0.0, 'dy': 0.0, 'yaw_offset_rad': 0.0}}
@@ -150,11 +164,12 @@ class RosbridgeClient:
                     await self._state_changed.wait()
             return await asyncio.wait_for(wait(), timeout)
 
-    def mark_camera_fault(self):
-        # Start a new rate window, retaining the last accepted capture stamp
-        # so buffered or repeated headers cannot count towards recovery.
-        self._fault_latched_mono = self._clock()
-        self._fault_latched_wall = self._wall_clock()
+    def mark_camera_fault(self, robot_stamp=None):
+        # A buffered pre-fault capture can arrive after the PC saw the fault.
+        # Preserve the capture floor across repeated runner and gate reports.
+        self._fault_pc_mono = self._clock()
+        self._fault_robot_stamp = max(self._fault_robot_stamp, self._last_stamp or 0.0,
+                                      robot_stamp or 0.0)
         self._arrivals.clear()
         self._stamps.clear()
         self._last_fresh = None
@@ -174,7 +189,8 @@ class RosbridgeClient:
             hz = min((count - 1) / max(capture, delivery), count / (now - self._arrivals[0]))
             # ROS epoch stamps lose sub-microsecond precision as floats.
             hz = round(hz, 5)
-        if age > 1 or self._stagnant or not self.is_connected:
+        recovering = self._fault_pc_mono is not None and count < self._arrivals.maxlen
+        if recovering or age > 1 or self._stagnant or not self.is_connected:
             status = 'fault'
         else:
             status = 'healthy' if hz >= 10 else 'warn' if hz >= 5 else 'fault'
@@ -194,8 +210,8 @@ class RosbridgeClient:
         # ROS header.stamp uses wall time. Carry the delay at receipt forward
         # on the monotonic clock so later wall-clock jumps cannot refresh it.
         arrival = self._clock()
-        if self._fault_latched_mono is not None and (
-                arrival <= self._fault_latched_mono or stamp <= self._fault_latched_wall):
+        if self._fault_pc_mono is not None and (
+                arrival <= self._fault_pc_mono or stamp <= self._fault_robot_stamp):
             return
         delay = self._wall_clock() - stamp
         if not math.isfinite(delay) or delay < -.05:

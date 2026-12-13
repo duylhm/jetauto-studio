@@ -52,9 +52,9 @@ async def robot_status(request: Request):
 async def restart_ros(request: Request, body: RestartRosRequest | None = None):
     coord = request.app.state.safety_coordinator
     # Reject an in-flight arm immediately, then recheck after any lock wait.
-    coord.assert_can_restart_ros()
+    coord.assert_not_arming()
     async with coord._transition:
-        coord.assert_can_restart_ros()
+        await coord.verify_safe_to_restart_ros()
         service = (body or RestartRosRequest()).service_name
         message = await coord.transport.restart_ros_service(service)
         return RestartRosResponse(restarted=True, service_name=service, safety_state=coord.state, message=message)
