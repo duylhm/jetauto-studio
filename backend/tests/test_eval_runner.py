@@ -46,7 +46,9 @@ async def wait_done(runner, job_id):
     async with asyncio.timeout(15):
         while (detail := await runner.get_detail(job_id)).job.state in ('QUEUED', 'RUNNING'):
             await asyncio.sleep(0.01)
-    return detail
+        if task := runner._tasks.get(job_id):
+            await asyncio.gather(task, return_exceptions=True)
+    return await runner.get_detail(job_id)
 
 
 @pytest.mark.asyncio
