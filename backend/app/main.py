@@ -21,7 +21,9 @@ from app.services.safety_coordinator import SafetyCoordinator
 from app.services.profile_registry import ProfileRegistry
 from app.services.sftp_transfer import SFTPWeightUploader
 from app.services.runner_manager import RunnerManager
-from app.api import profiles, robot, safety, ws
+from app.services.bag_manager import BagSessionManager
+from app.services.eval_runner import EvalRunner
+from app.api import bags, eval, profiles, robot, safety, ws
 
 
 def create_app(settings: StudioSettings, pick_folder_fn=None, *, transport=None, rosbridge=None,
@@ -40,6 +42,9 @@ def create_app(settings: StudioSettings, pick_folder_fn=None, *, transport=None,
             await asyncio.to_thread(lock.acquire)
         try:
             await asyncio.to_thread(db.init_schema)
+            if hasattr(app.state.bag_manager, 'recover_interrupted'):
+                await app.state.bag_manager.recover_interrupted()
+            await app.state.eval_runner.recover_interrupted()
             monitor = asyncio.create_task(app.state.safety_coordinator.monitor_health())
             try:
                 yield
@@ -52,13 +57,16 @@ def create_app(settings: StudioSettings, pick_folder_fn=None, *, transport=None,
                 await app.state.runner_manager.close()
             finally:
                 try:
-                    await app.state.rosbridge.disconnect()
+                    await app.state.eval_runner.close()
                 finally:
                     try:
-                        await app.state.transport.disconnect()
+                        await app.state.rosbridge.disconnect()
                     finally:
-                        if enable_lock:
-                            await asyncio.to_thread(lock.release)
+                        try:
+                            await app.state.transport.disconnect()
+                        finally:
+                            if enable_lock:
+                                await asyncio.to_thread(lock.release)
 
     app = FastAPI(title="JetAuto Lab Studio Local Control & Evaluation API", version="1.0.0", lifespan=lifespan)
     app.state.settings = settings
@@ -73,8 +81,12 @@ def create_app(settings: StudioSettings, pick_folder_fn=None, *, transport=None,
     root = Path(__file__).resolve().parents[2]
     app.state.profile_registry = ProfileRegistry(root / 'profiles', root / 'contracts/profile.schema.json')
     app.state.weight_uploader = SFTPWeightUploader(app.state.transport)
+    app.state.bag_manager = bag_manager if bag_manager is not None else BagSessionManager(
+        db, app.state.transport, coordinator=app.state.safety_coordinator)
+    app.state.eval_runner = EvalRunner(db, scripts_dir=settings.eval_scripts_dir,
+        jobs_dir=settings.db_path.parent / 'eval_jobs', coordinator=app.state.safety_coordinator)
     app.state.runner_manager = RunnerManager(app.state.profile_registry, app.state.transport,
-        app.state.rosbridge, app.state.safety_coordinator, bag_manager)
+        app.state.rosbridge, app.state.safety_coordinator, app.state.bag_manager)
     app.add_middleware(CORSMiddleware, allow_origins=list(settings.allowed_origins),
                        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
                        allow_headers=["Authorization", "Content-Type"])
@@ -84,6 +96,8 @@ def create_app(settings: StudioSettings, pick_folder_fn=None, *, transport=None,
     app.include_router(safety.router)
     app.include_router(ws.router)
     app.include_router(profiles.router)
+    app.include_router(bags.router)
+    app.include_router(eval.router)
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request, exc):

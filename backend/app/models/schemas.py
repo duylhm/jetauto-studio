@@ -311,3 +311,108 @@ class TrialStopResponse(BaseModel):
     stopped: bool
     safety_state: SafetyState
     bag_session_id: str | None = None
+
+
+class BagPresetSummary(BaseModel):
+    id: str
+    label: str
+    topics: list[str]
+    estimated_mb_per_min: float
+    bandwidth_warning: str | None = None
+
+
+class BagStartRequest(BaseModel):
+    experiment_group: str
+    prefix: str
+    tag: str
+    preset_id: str
+    pc_dest_dir: str
+    auto_delete_robot_copy: bool = False
+
+
+class BagSessionRecord(BaseModel):
+    session_id: str
+    experiment_group: str
+    filename: str
+    preset_id: str
+    state: BagSessionState
+    robot_path: str
+    pc_dest_dir: str
+    pc_final_path: str | None = None
+    remote_sha256: str | None = None
+    local_sha256: str | None = None
+    size_bytes: int | None = None
+    message_count: int | None = None
+    auto_delete_robot_copy: bool
+    remote_deleted: bool = False
+    error_message: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class BagSessionListResponse(BaseModel):
+    sessions: list[BagSessionRecord]
+    presets: list[BagPresetSummary]
+
+
+class EvalCompareRequest(BaseModel):
+    ref_bag_path: str
+    vint_bag_path: str
+    goal_thresh: float = 0.50
+    speed: float = 0.85
+    generate_gif: bool = True
+
+
+class EvalExtractRequest(BaseModel):
+    input_dir: str
+    rate_hz: float = 4.0
+    max_pause_sec: float = 4.0
+    force: bool = False
+
+
+class EvalJobRecord(BaseModel):
+    job_id: str
+    job_type: Literal['compare', 'extract']
+    state: Literal['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED']
+    job_dir: str
+    return_code: int | None = None
+    error_message: str | None = None
+    created_at: str
+    completed_at: str | None = None
+
+
+class EvalCompareMetrics(BaseModel):
+    schema_version: Literal['1.0']
+    reached_goal: bool | None = None
+    final_goal_dist_m: float | None = None
+    path_length_ref_m: float | None = None
+    path_length_vint_m: float | None = None
+    spl_ref: float
+    spl_euclid: float
+    # The comparison script reports None when no scan clearance is available.
+    min_clearance_m: float | None = None
+
+
+class RunManifest(BaseModel):
+    schema_version: Literal['1.0'] = '1.0'
+    job_id: str
+    script_path: str
+    script_sha256: str
+    argv: list[str]
+    input_hashes: dict[str, str]
+    termination_reason: str | None = None
+    created_at: str
+
+
+class EvalArtifactInfo(BaseModel):
+    filename: str
+    media_type: str
+    size_bytes: int
+    url: str
+
+
+class EvalJobDetail(BaseModel):
+    job: EvalJobRecord
+    metrics: EvalCompareMetrics | None = None
+    run_manifest: RunManifest | None = None
+    artifacts: list[EvalArtifactInfo]
