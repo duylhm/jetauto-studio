@@ -731,10 +731,11 @@ def test_log_pump_enospc_error_keeps_monitor_and_recorder_stoppable(tmp_path, fa
         (state_dir / "logs" / "full.log").mkdir(parents=True)
     # The wrapper is also used by the detached monitor subprocess, so write
     # failure injection crosses CLI boundaries without any production test hook.
+    repo_root = str(Path(__file__).resolve().parents[2])
     wrapper = tmp_path / "supervisor_wrapper.py"
     wrapper.write_text(
-        "import sys\nfrom robot_side import job_supervisor as m\n"
-        "def enospc(self, data):\n"
+        "import sys\nsys.path.insert(0, {!r})\nfrom robot_side import job_supervisor as m\n".format(repo_root)
+        + "def enospc(self, data):\n"
         "    raise OSError(28, 'No space left on device')\n"
         + ("m.RotatingJobLogWriter.write = enospc\n" if failure == "write" else "")
         + "m.__file__ = __file__\nsys.exit(m.main())\n",
@@ -850,10 +851,11 @@ def test_windows_monitor_death_signals_verified_child_not_stale_monitor(tmp_path
 
 @pytest.mark.parametrize("failure", ["unexpected-pump", "exit-open", "exit-replace"])
 def test_exec_monitor_reaps_child_and_handles_exit_status_io_failure(tmp_path, failure):
+    repo_root = str(Path(__file__).resolve().parents[2])
     wrapper = tmp_path / "monitor_wrapper.py"
     wrapper.write_text(
-        "import builtins, sys\nfrom robot_side import job_supervisor as m\n"
-        "original_open = builtins.open\noriginal_replace = m.os.replace\n"
+        "import builtins, sys\nsys.path.insert(0, {!r})\nfrom robot_side import job_supervisor as m\n".format(repo_root)
+        + "original_open = builtins.open\noriginal_replace = m.os.replace\n"
         "def broken_pump(*args):\n    raise ValueError('unexpected log failure')\n"
         "def broken_open(path, *args, **kwargs):\n"
         "    if str(path).endswith('.exit.json.tmp'):\n"
