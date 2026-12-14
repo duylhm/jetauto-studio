@@ -529,11 +529,26 @@ class SafetyCoordinator:
             raise HTTPException(409, 'Idle keys and explicit confirmation required')
         previous, revision = self.state, self._safety_revision
         self._check_clear(client_id, revision)
-        await self._command('CLEAR_LATCH', SafetyState.DISARMED,
+        ack = await self._command('CLEAR_LATCH', SafetyState.DISARMED,
                             before_send=lambda: self._check_clear(client_id, revision),
                             keys_idle=True, fault_resolved=True)
         if self.state != previous or revision != self._safety_revision:
             raise HTTPException(409, 'Safety state changed while clearing')
+        stamp = robot_stamp(ack)
+        if self._last_arm_robot_ts is not None and stamp is not None and stamp <= self._last_arm_robot_ts:
+            raise HTTPException(409, 'Clear acknowledgement predates the last arm')
+        # CLEAR_LATCH is an explicit disarm acknowledgement even while the
+        # local latch intentionally rejects ordinary DISARMED broadcasts.
+        self._last_gate_report = dict(ack)
+        if type(ack.get('session_epoch')) is int:
+            self._gate_epoch = max(self._gate_epoch, ack['session_epoch'])
+        if stamp is not None:
+            self._gate_robot_ts = max(self._gate_robot_ts, stamp)
+        self._last_arm_robot_ts = self._arm_generation = self._arm_epoch = self._confirmed_arm = None
+        self._autonomous_arm_wall = None
+        self.disarm_confirmed = True
+        self._disarm_ack = None
+        self._disarm_published = False
         self.state = SafetyState.DISARMED
         self.fault_reason = None
         self._active_faults.clear()

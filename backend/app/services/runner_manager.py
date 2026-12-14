@@ -119,6 +119,7 @@ class RunnerManager:
     async def launch(self, profile_id: str, body: ProfileLaunchRequest):
         profile = self.registry.get_profile(profile_id)
         specs = self.registry.build_process_specs(profile_id, body.parameters)
+        path_checks = self.registry.collect_robot_path_checks(profile_id, body.parameters)
         self._check_launch(profile, body)
         metrics = await self.transport.probe_system_health()
         self.coordinator.check_gpu_admission(metrics)
@@ -170,9 +171,12 @@ class RunnerManager:
                     self._check_launch(profile, body, trial, revision)
                     # Retain uncertain starts for rollback after transport loss.
                     trial.jobs.append((spec, job_id))
-                    result = await self.transport.run_supervisor_cmd(dict(
+                    payload = dict(
                         action="start_job", job_id=job_id, role=spec.role, argv=argv,
-                        cwd=spec.cwd, env=spec.env, stop_policy=spec.stop_policy))
+                        cwd=spec.cwd, env=spec.env, stop_policy=spec.stop_policy)
+                    if path_checks:
+                        payload["path_checks"] = path_checks
+                    result = await self.transport.run_supervisor_cmd(payload)
                     if result.get("ok") is not True or result.get("job", {}).get("state") != "RUNNING":
                         raise HTTPException(409, "Process did not start")
                     trial.started_jobs.add(job_id)
