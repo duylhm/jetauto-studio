@@ -38,7 +38,11 @@ except ImportError:
 TERMINAL_JOB_STATES = ("STOPPED", "EXITED", "STALE")
 
 
-class DuplicateJobError(ValueError):
+class PreSpawnRejectionError(ValueError):
+    """Raised strictly before any child process is spawned (safe to release claims)."""
+
+
+class DuplicateJobError(PreSpawnRejectionError):
     """Raised when start_job is called for a job_id whose process is still verified ALIVE."""
 
 
@@ -491,21 +495,24 @@ def _spawn_with_detached_exit_monitor(
         options["start_new_session"] = True
     else:
         options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    proc = subprocess.Popen(
-        [sys.executable, os.path.abspath(__file__), "--exec-monitor", exit_json_path,
-         boot_id, log_path, str(log_max_bytes), str(log_backups), "--"] + argv_list,
-        cwd=resolved_cwd,
-        env=merged_env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        **options
-    )
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--exec-monitor", exit_json_path,
+             boot_id, log_path, str(log_max_bytes), str(log_backups), "--"] + argv_list,
+            cwd=resolved_cwd,
+            env=merged_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            **options
+        )
+    except OSError as exc:
+        raise PreSpawnRejectionError(str(exc))
     try:
         handshake = json.loads(proc.stdout.readline().decode("utf-8"))
         if not handshake.get("ok"):
-            raise OSError(handshake.get("error") or "Monitor failed to spawn child")
+            raise PreSpawnRejectionError(handshake.get("error") or "Monitor failed to spawn child")
         ticks = int(handshake["monitor_ticks"])
         mon_pid = int(handshake.get("monitor_pid", proc.pid))
         child_pid = int(handshake["child_pid"])
@@ -526,9 +533,9 @@ def _validate_job_id(job_id):
     # type: (str) -> str
     cleaned = str(job_id or "").strip()
     if not cleaned:
-        raise ValueError("job_id must be non-empty")
+        raise PreSpawnRejectionError("job_id must be non-empty")
     if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
-        raise ValueError("Invalid job_id (path separators forbidden): {}".format(cleaned))
+        raise PreSpawnRejectionError("Invalid job_id (path separators forbidden): {}".format(cleaned))
     return cleaned
 
 
@@ -665,6 +672,9 @@ class JobSupervisorCore(object):
         if record.get("boot_id") != current_boot:
             return ("STALE_BOOT", None)
 
+        if record.get("pid") is None:
+            return ("UNPERSISTED_SPAWN", None)
+
         persisted_rc = self._read_persisted_exit_code(record)
         if persisted_rc is not None:
             return ("DEAD", persisted_rc)
@@ -720,17 +730,17 @@ class JobSupervisorCore(object):
         clean_id = _validate_job_id(job_id)
         role_clean = str(role or "").strip()
         if not role_clean:
-            raise ValueError("role must be non-empty")
+            raise PreSpawnRejectionError("role must be non-empty")
         if stop_policy not in STOP_POLICIES:
-            raise ValueError(
+            raise PreSpawnRejectionError(
                 "Invalid stop_policy {!r}; expected one of {}".format(
                     stop_policy, STOP_POLICIES
                 )
             )
         if role_clean == "recorder" and stop_policy != STOP_POLICY_SIGINT_ONLY:
-            raise ValueError("Recorder jobs MUST use stop_policy='SIGINT_ONLY'")
+            raise PreSpawnRejectionError("Recorder jobs MUST use stop_policy='SIGINT_ONLY'")
         if not argv or not isinstance(argv, (list, tuple)):
-            raise ValueError("argv must be a non-empty list of strings")
+            raise PreSpawnRejectionError("argv must be a non-empty list of strings")
 
         for chk in (path_checks or []):
             root = str(chk.get("root") or "")
@@ -743,7 +753,7 @@ class JobSupervisorCore(object):
             except ValueError:
                 contained = False
             if not contained or (not is_dir and real_path == real_root):
-                raise ValueError("Resolved robot path escapes declared root: {!r} -> {!r} (root {!r})".format(
+                raise PreSpawnRejectionError("Resolved robot path escapes declared root: {!r} -> {!r} (root {!r})".format(
                     candidate, real_path, real_root))
 
         argv_list = [str(item) for item in argv]
@@ -770,6 +780,12 @@ class JobSupervisorCore(object):
                                 clean_id,
                                 existing_rec.get("pid"),
                                 existing_rec.get("pgid"),
+                            )
+                        )
+                    if id_state == "UNPERSISTED_SPAWN":
+                        raise RuntimeError(
+                            "Job {!r} has an unconfirmed post-spawn record on this boot".format(
+                                clean_id
                             )
                         )
                     if id_state in ("STALE_BOOT", "STALE_TICKS"):
@@ -805,27 +821,60 @@ class JobSupervisorCore(object):
                     os.remove(old_path)
                 except FileNotFoundError:
                     pass
-            if detached_log_pump:
-                proc, monitor_pid, monitor_ticks, child_pid, child_ticks = _spawn_with_detached_exit_monitor(
-                    argv_list=argv_list,
-                    resolved_cwd=resolved_cwd,
-                    merged_env=merged_env,
-                    exit_json_path=exit_json_path,
-                    boot_id=boot_id,
-                    log_path=log_path,
-                    log_max_bytes=self._log_max_bytes,
-                    log_backups=self._log_backups,
-                )
-            else:
-                proc = subprocess.Popen(
-                    argv_list,
-                    cwd=resolved_cwd,
-                    env=merged_env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
+            starting_record = {
+                "job_id": clean_id,
+                "role": role_clean,
+                "argv": argv_list,
+                "cwd": resolved_cwd,
+                "stop_policy": stop_policy,
+                "pid": None,
+                "pgid": None,
+                "boot_id": boot_id,
+                "proc_start_ticks": None,
+                "child_pid": None,
+                "child_start_ticks": None,
+                "state": "STARTING",
+                "exit_code": None,
+                "log_path": log_path,
+                "signals_sent": [],
+                "started_at": time.time(),
+            }
+            try:
+                self._persist_record(starting_record)
+            except OSError as exc:
+                raise PreSpawnRejectionError(str(exc))
+
+            try:
+                if detached_log_pump:
+                    proc, monitor_pid, monitor_ticks, child_pid, child_ticks = _spawn_with_detached_exit_monitor(
+                        argv_list=argv_list,
+                        resolved_cwd=resolved_cwd,
+                        merged_env=merged_env,
+                        exit_json_path=exit_json_path,
+                        boot_id=boot_id,
+                        log_path=log_path,
+                        log_max_bytes=self._log_max_bytes,
+                        log_backups=self._log_backups,
+                    )
+                else:
+                    try:
+                        proc = subprocess.Popen(
+                            argv_list,
+                            cwd=resolved_cwd,
+                            env=merged_env,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
+                    except OSError as exc:
+                        raise PreSpawnRejectionError(str(exc))
+            except PreSpawnRejectionError:
+                try:
+                    os.remove(existing_json_path)
+                except OSError:
+                    pass
+                raise
 
             pid = int(monitor_pid) if monitor_pid is not None else int(proc.pid)
             if hasattr(os, "getpgid"):
@@ -868,8 +917,16 @@ class JobSupervisorCore(object):
                 "signals_sent": [],
                 "started_at": time.time(),
             }
+            try:
+                self._persist_record(record)
+            except Exception:
+                best_effort_sig = "SIGINT" if stop_policy == STOP_POLICY_SIGINT_ONLY else "SIGKILL"
+                try:
+                    self._signal_fn(int(pgid), best_effort_sig, proc)
+                except Exception:
+                    pass
+                raise
             self._live_procs[clean_id] = (proc, boot_id, int(ticks))
-            self._persist_record(record)
             return dict(record)
 
     def start_group_with_rollback(self, specs, readiness_fn):
@@ -971,6 +1028,8 @@ class JobSupervisorCore(object):
                 return dict(record)
 
             identity_state, dead_rc = self._check_identity(record)
+            if identity_state == "UNPERSISTED_SPAWN":
+                return dict(record)
             if identity_state in ("STALE_BOOT", "STALE_TICKS"):
                 record["state"] = "STALE"
                 record["stale_reason"] = identity_state.lower()
@@ -1205,8 +1264,42 @@ def main():
     try:
         payload = json.loads(raw)
         resp = handle_cli_request(payload)
+    except PreSpawnRejectionError as exc:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "error_code": "PRE_SPAWN_REJECTED",
+                    "spawned": False,
+                }
+            )
+            + "\n"
+        )
+        return 1
+    except KeyError as exc:
+        err_msg = exc.args[0] if exc.args and isinstance(exc.args[0], str) else str(exc)
+        extra = {}  # type: Dict[str, Any]
+        if err_msg.startswith("Unknown job_id: "):
+            extra["error_code"] = "UNKNOWN_JOB_ID"
+            extra["job_never_recorded"] = True
+        else:
+            extra["error_code"] = "SUPERVISOR_ERROR"
+        out_err = {"ok": False, "error": str(exc)}
+        out_err.update(extra)
+        sys.stdout.write(json.dumps(out_err) + "\n")
+        return 1
     except Exception as exc:
-        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "error_code": "SUPERVISOR_ERROR",
+                }
+            )
+            + "\n"
+        )
         return 1
 
     sys.stdout.write(json.dumps(resp) + "\n")
