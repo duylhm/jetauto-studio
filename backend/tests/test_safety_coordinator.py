@@ -340,6 +340,7 @@ async def test_reconnect_forces_disarmed_from_armed_but_preserves_latches(tmp_pa
 @pytest.mark.parametrize("clear_stamp", [900, 1000, 3000, None])
 async def test_clear_after_arm_reconciles_restart_only_with_ordered_ack(tmp_path, autonomous, clear_stamp):
     transport, ros = FakeTransport(), FakeRosbridge()
+    ros._wall_clock = lambda: 0.0
     app = create_app(settings_for(tmp_path), transport=transport, rosbridge=ros)
     coord = app.state.safety_coordinator
     coord.claim_control("owner")
@@ -364,7 +365,7 @@ async def test_clear_after_arm_reconciles_restart_only_with_ordered_ack(tmp_path
     else:
         await coord.arm_manual("owner")
         await coord.trigger_estop()
-    if clear_stamp is not None and clear_stamp <= 1000:
+    if clear_stamp is None or clear_stamp <= 1000:
         with pytest.raises(HTTPException) as rejected:
             await coord.clear_latch("owner", True, True)
         assert rejected.value.status_code == 409
@@ -382,6 +383,163 @@ async def test_clear_after_arm_reconciles_restart_only_with_ordered_ack(tmp_path
     assert response.status_code == 200
     assert response.json()["restarted"] is True
     assert transport.restarted_services == ["start_app_node.service"]
+
+
+async def test_clear_waits_for_ack_newer_than_latest_latch_over_rosbridge(tmp_path):
+    packets, received = asyncio.Queue(), asyncio.Queue()
+    clearing = asyncio.Event()
+
+    def report(state, stamp):
+        data = dict(state=state, stamp=stamp, session_epoch=1, generation_id=0)
+        return json.dumps(dict(topic="/jetauto_studio/safety_state",
+                               msg=dict(data=json.dumps(data))))
+
+    class Socket:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            return await packets.get()
+
+        async def send(self, raw):
+            packet = json.loads(raw)
+            if packet["topic"] != "/jetauto_studio/safety_cmd":
+                return
+            fields = json.loads(packet["msg"]["data"])
+            if fields["command"] == "ARM_MANUAL":
+                packets.put_nowait(report("ARMED_MANUAL", 100))
+            elif fields["command"] == "CLEAR_LATCH":
+                clearing.set()
+
+    ros = RosbridgeClient()
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), ros)
+    coord.claim_control("owner")
+    ros.query_cmd_vel_publishers = FakeRosbridge().query_cmd_vel_publishers
+
+    async def observe(data):
+        await coord.on_robot_state(data)
+        received.put_nowait(data)
+
+    ros.set_callbacks(on_safety_state=observe)
+    ros._ws, ros.is_connected = Socket(), True
+    reader = asyncio.create_task(ros._receive())
+    pending = None
+    try:
+        await coord.arm_manual("owner")
+        assert (await received.get())["stamp"] == 100
+        packets.put_nowait(report("ESTOP_LATCHED", 300))
+        assert (await received.get())["stamp"] == 300
+        # A pending DISARM requires authoritative confirmation before restart.
+        await coord.disarm()
+        pending = asyncio.create_task(coord.clear_latch("owner", True, True))
+        await asyncio.wait_for(clearing.wait(), 1)
+        packets.put_nowait(report("DISARMED", 200))
+        assert (await received.get())["stamp"] == 200
+        # Drain runnable command/wait tasks without a wall-clock timing race.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not pending.done()
+        assert coord.state == "ESTOP_LATCHED"
+        assert not coord.disarm_confirmed
+        with pytest.raises(HTTPException):
+            await coord.verify_safe_to_restart_ros()
+
+        packets.put_nowait(report("DISARMED", 350))
+        assert (await asyncio.wait_for(pending, 1)).safety_state == "DISARMED"
+        assert coord.disarm_confirmed
+        await coord.verify_safe_to_restart_ros()
+    finally:
+        if pending:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
+@pytest.mark.parametrize("evidence", [
+    {"stamp": 200, "session_epoch": 1}, {"stamp": 300, "session_epoch": 1},
+    {"session_epoch": 1}, {"stamp": 0, "session_epoch": 1},
+    {"stamp": float("inf"), "session_epoch": 1},
+    {"stamp": float("nan"), "session_epoch": 1},
+    {"stamp": 350}, {"stamp": 350, "session_epoch": True},
+    {"stamp": 350, "session_epoch": 1.0}, {"stamp": 350, "session_epoch": 0},
+])
+async def test_clear_rejects_invalid_evidence_after_stamped_latch(tmp_path, evidence):
+    ros = FakeRosbridge()
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), ros)
+    coord.claim_control("owner")
+    await coord.on_robot_state(dict(state="ARMED_MANUAL", stamp=100, session_epoch=1))
+    await coord.on_robot_state(dict(state="ESTOP_LATCHED", stamp=300, session_epoch=1))
+    await coord.disarm()
+
+    async def acknowledge(command, expected_state, before_send, **fields):
+        before_send()
+        assert fields["session_epoch"] == 1
+        return dict(state=expected_state, **evidence)
+
+    ros.command_and_wait = acknowledge
+    with pytest.raises(HTTPException) as rejected:
+        await coord.clear_latch("owner", True, True)
+    assert rejected.value.status_code == 409
+    assert coord.state == "ESTOP_LATCHED" and not coord.disarm_confirmed
+    assert coord.robot_reported_state == "ESTOP_LATCHED"
+    with pytest.raises(HTTPException):
+        await coord.verify_safe_to_restart_ros()
+
+
+async def test_clear_requires_ack_after_autonomous_arm_clock_skew_boundary(tmp_path):
+    ros = FakeRosbridge()
+    ros._wall_clock = lambda: 100.1
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), ros)
+    coord.claim_control("owner")
+    coord.set_autonomous_armed("trial", 1)
+    await coord.on_robot_state(dict(state="ESTOP_LATCHED", stamp=100.14, session_epoch=0))
+    stamp = 100.15
+
+    async def acknowledge(command, expected_state, before_send, **fields):
+        before_send()
+        return dict(state=expected_state, stamp=stamp, session_epoch=fields["session_epoch"])
+
+    ros.command_and_wait = acknowledge
+    with pytest.raises(HTTPException):
+        await coord.clear_latch("owner", True, True)
+    assert coord.state == "ESTOP_LATCHED"
+    stamp = 100.151
+    assert (await coord.clear_latch("owner", True, True)).safety_state == "DISARMED"
+    await coord.verify_safe_to_restart_ros()
+
+
+@pytest.mark.parametrize("delayed", [
+    {"state": "ESTOP_LATCHED", "stamp": 200},
+    {"state": "FAULT_LOCKED", "stamp": 300},
+    {"state": "DISARMED"},
+])
+async def test_rosbridge_command_ignores_stale_latch_and_unstamped_reports(delayed):
+    ros = RosbridgeClient()
+    ros.is_connected = True
+    ros.latest_robot_safety_state = dict(state="ESTOP_LATCHED", stamp=300, session_epoch=1)
+    sent = asyncio.Event()
+
+    async def publish(command, **fields):
+        sent.set()
+
+    ros.publish_safety_cmd = publish
+    pending = asyncio.create_task(ros.command_and_wait("CLEAR_LATCH", "DISARMED", session_epoch=1))
+    try:
+        await sent.wait()
+        ros.latest_robot_safety_state = dict(delayed, session_epoch=1)
+        ros._state_version += 1
+        ros._state_changed.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not pending.done()
+        ros.latest_robot_safety_state = dict(state="DISARMED", stamp=350, session_epoch=1)
+        ros._state_version += 1
+        ros._state_changed.set()
+        assert (await pending)["stamp"] == 350
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
 
 
 async def test_restart_ros_returns_409_while_armed_and_200_when_disarmed_or_latched(tmp_path: Path):
@@ -1111,7 +1269,7 @@ async def test_queued_clear_cannot_clear_newer_estop_on_gate(tmp_path):
         if command == "ESTOP":
             gate.trigger_estop(fields["reason"])
         elif command == "CLEAR_LATCH":
-            gate.clear_latch(**fields)
+            gate.clear_latch(keys_idle=fields["keys_idle"], fault_resolved=fields["fault_resolved"])
             if not first_sent.is_set():
                 first_sent.set()
                 return  # Hold the first acknowledgement while the next clear queues.

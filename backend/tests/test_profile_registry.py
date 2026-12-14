@@ -428,6 +428,83 @@ async def running_trial(lab):
     return lab.app.state.runner_manager.trials[response.json()["trial_id"]]
 
 
+@pytest.mark.parametrize("rejected_role", ["model", "controller"])
+async def test_pre_spawn_path_rejection_releases_claims_and_allows_relaunch(lab, rejected_role):
+    run = lab.robot.run_supervisor_cmd
+    rejected_id = None
+
+    async def supervisor(payload):
+        nonlocal rejected_id
+        if payload["action"] == "start_job" and payload["role"] == rejected_role:
+            assert payload.get("path_checks")
+            rejected_id = payload["job_id"]
+            return {"ok": False, "error": "Resolved robot path escapes declared root"}
+        if payload["action"] == "stop_job" and payload["job_id"] not in lab.robot.jobs:
+            return {"ok": False, "error": "'Unknown job_id: {}'".format(payload["job_id"])}
+        result = await run(payload)
+        if payload["action"] == "start_job" and payload["role"] == "model":
+            await lab.ros._runner_status_cb(dict(lab.robot.ids, state="READY"))
+        return result
+
+    lab.body["parameters"] = {"goal": "linked.png"}
+    lab.robot.run_supervisor_cmd = supervisor
+    response = await lab.client.post(PROFILE + "/launch", json=lab.body)
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Process did not start"
+    assert lab.coord.state == "DISARMED"
+    assert rejected_id not in lab.robot.jobs
+    assert all(job["state"] == "STOPPED" for job in lab.robot.jobs.values())
+    manager = lab.app.state.runner_manager
+    manager.claims.acquire("next", ["gpu_model_slot", "camera_rgb", "lidar_scan", "motion_lease", "bag_io"])
+    manager.claims.release("next")
+
+    await lab.coord.on_robot_state(dict(state="DISARMED", session_epoch=0, generation_id=0))
+    lab.robot.run_supervisor_cmd = run
+    trial = await running_trial(lab)
+    await manager.stop(trial.trial_id)
+
+
+@pytest.mark.parametrize("start_failure", [TimeoutError, ConnectionError, asyncio.CancelledError])
+@pytest.mark.parametrize("stop_unknown", [False, True])
+async def test_uncertain_start_releases_claims_only_after_confirmed_unknown_job(lab, start_failure, stop_unknown):
+    run = lab.robot.run_supervisor_cmd
+
+    async def supervisor(payload):
+        if payload["action"] == "start_job":
+            raise start_failure("Start reply lost")
+        if payload["action"] == "stop_job":
+            if stop_unknown:
+                return {"ok": False, "error": "'Unknown job_id: {}'".format(payload["job_id"])}
+            raise ConnectionError("Stop unavailable")
+        return await run(payload)
+
+    lab.robot.run_supervisor_cmd = supervisor
+    if stop_unknown and start_failure is asyncio.CancelledError:
+        with pytest.raises(start_failure):
+            await lab.client.post(PROFILE + "/launch", json=lab.body)
+    else:
+        response = await lab.client.post(PROFILE + "/launch", json=lab.body)
+        assert response.status_code == 409
+        assert response.json()["detail"] == (
+            "Trial launch failed" if stop_unknown else "Trial cleanup unconfirmed; resources retained")
+    trial, = lab.app.state.runner_manager.trials.values()
+    assert lab.coord.state == "DISARMED"
+    await lab.coord.on_robot_state(dict(state="DISARMED", session_epoch=0, generation_id=0))
+    if stop_unknown:
+        assert trial.cleanup_complete
+        manager = lab.app.state.runner_manager
+        manager.claims.acquire("next", ["gpu_model_slot", "camera_rgb", "lidar_scan", "motion_lease", "bag_io"])
+        manager.claims.release("next")
+        lab.robot.run_supervisor_cmd = run
+        relaunched = await running_trial(lab)
+        await manager.stop(relaunched.trial_id)
+    else:
+        assert_trial_claims_retained(lab, trial)
+        response = await lab.client.post(PROFILE + "/launch", json=lab.body)
+        assert response.status_code == 409
+        assert response.json()["detail"] == "Profile resources are busy"
+
+
 def assert_trial_released(lab, trial, *, estop=False):
     assert trial.stopping and trial.state == "STOPPED"
     assert trial.cleanup_complete
