@@ -1038,3 +1038,42 @@ def test_exec_monitor_reaps_child_and_handles_exit_status_io_failure(tmp_path, f
         assert not exit_path.exists()
 
 
+def test_post_spawn_record_persistence_failure_retains_starting_record_and_never_claims_pre_spawn(
+    tmp_path, monkeypatch
+):
+    worker = _write_dummy_worker_script(tmp_path / "worker.py")
+    state_dir = tmp_path / "state"
+    sup = JobSupervisorCore(
+        state_dir=str(state_dir),
+        boot_id_fn=lambda: "boot-persist-fail",
+        disk_free_mib_fn=lambda: 4096.0,
+    )
+    orig_persist = sup._persist_record
+    calls = []
+
+    def fail_running_persist(rec):
+        calls.append(rec.get("state"))
+        if rec.get("state") == "RUNNING":
+            raise OSError("disk error persisting post-spawn RUNNING record")
+        return orig_persist(rec)
+
+    monkeypatch.setattr(sup, "_persist_record", fail_running_persist)
+    with pytest.raises(OSError, match="persisting post-spawn RUNNING record"):
+        sup.start_job(
+            job_id="post-spawn-fail",
+            role="model",
+            argv=[sys.executable, str(worker)],
+            cwd=str(tmp_path),
+            env={},
+            stop_policy="SIGINT_THEN_TERM",
+        )
+    assert calls == ["STARTING", "RUNNING"]
+    saved = json.loads((state_dir / "jobs" / "post-spawn-fail.json").read_text(encoding="utf-8"))
+    assert saved["state"] == "STARTING"
+    assert saved["pid"] is None
+    # stop_job MUST NOT return Unknown job_id or terminal STOPPED/EXITED
+    stop_res = sup.stop_job("post-spawn-fail", estop=False)
+    assert stop_res["state"] == "STARTING"
+
+
+
