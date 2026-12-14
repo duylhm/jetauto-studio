@@ -1076,4 +1076,43 @@ def test_post_spawn_record_persistence_failure_retains_starting_record_and_never
     assert stop_res["state"] == "STARTING"
 
 
+def test_stop_before_delayed_start_writes_durable_tombstone_preventing_late_spawn(tmp_path):
+    from robot_side.job_supervisor import PreSpawnRejectionError
+
+    worker = _write_dummy_worker_script(tmp_path / "worker.py")
+    state_dir = tmp_path / "state"
+    sup_stop = JobSupervisorCore(
+        state_dir=str(state_dir),
+        boot_id_fn=lambda: "boot-race",
+        disk_free_mib_fn=lambda: 4096.0,
+    )
+    sup_start = JobSupervisorCore(
+        state_dir=str(state_dir),
+        boot_id_fn=lambda: "boot-race",
+        disk_free_mib_fn=lambda: 4096.0,
+    )
+
+    # Simulate stop_job arriving while a delayed start_job has not yet entered its STARTING write
+    cancelled = sup_stop.stop_job("delayed-trial", estop=False)
+    assert cancelled["state"] == "STOPPED"
+    assert cancelled["cancelled_before_start"] is True
+    assert cancelled["timed_out"] is False
+
+    # Resuming start_job MUST observe the durable cancellation tombstone and abort pre-spawn!
+    with pytest.raises(PreSpawnRejectionError, match="cancelled before spawn"):
+        sup_start.start_job(
+            job_id="delayed-trial",
+            role="model",
+            argv=[sys.executable, str(worker)],
+            cwd=str(tmp_path),
+            env={},
+            stop_policy="SIGINT_THEN_TERM",
+        )
+
+    persisted = json.loads((state_dir / "jobs" / "delayed-trial.json").read_text(encoding="utf-8"))
+    assert persisted["state"] == "STOPPED"
+    assert persisted["cancelled_before_start"] is True
+
+
+
 
