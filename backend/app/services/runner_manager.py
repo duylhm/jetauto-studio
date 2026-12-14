@@ -320,7 +320,11 @@ class RunnerManager:
                 except Exception as exc:
                     failures.append(exc)
             if failures:
-                await self.coordinator.trigger_fault("Trial cleanup unconfirmed")
+                trial.cleanup_error = "Trial cleanup unconfirmed; resources retained"
+                # A completed disarm remains DISARMED even when process
+                # teardown is uncertain. Claims still block resource reuse.
+                if self.coordinator.state != SafetyState.DISARMED:
+                    await self.coordinator.trigger_fault("Trial cleanup unconfirmed")
                 raise HTTPException(409, "Trial cleanup unconfirmed; resources retained")
             self.claims.release(trial.trial_id)
             trial.cleanup_complete = True

@@ -250,7 +250,12 @@ class SafetyCoordinator:
 
     async def _stop_trials(self, reason, *, estop=False):
         if self.runner_manager:
-            await self.runner_manager.stop_active(reason, estop=estop)
+            try:
+                await self.runner_manager.stop_active(reason, estop=estop)
+            except Exception:
+                # Unconfirmed cleanup retains claims; it must not interrupt
+                # braking or publication of the safety transition.
+                pass
 
     async def on_reconnect(self, robot_state=None):
         if robot_state:
@@ -487,13 +492,15 @@ class SafetyCoordinator:
                     await asyncio.wait_for(self.transport.ssh_zero_velocity(reason=reason), 3)
                 except Exception:
                     pass
-            # Start process teardown independently of browser delivery.
-            await self._stop_trials(reason, estop=True)
+            # Supervisor-wide braking and browser delivery must not wait for
+            # trial cleanup or depend on its success.
             if self.transport.is_connected:
                 await asyncio.gather(
+                    self._stop_trials(reason, estop=True),
                     self.transport.run_supervisor_cmd({'action': 'stop_all', 'estop': True}),
                     self.notify(), return_exceptions=True)
             else:
+                await self._stop_trials(reason, estop=True)
                 await self.notify()
         finally:
             self._estops_pending -= 1
@@ -624,7 +631,8 @@ class SafetyCoordinator:
 
             async def cancel_trial():
                 if self.runner_manager and trial in self.runner_manager.trials:
-                    await self._stop_trials('manual_override')
+                    # Handover requires confirmed cancellation, unlike braking.
+                    await self.runner_manager.stop_active('manual_override')
                     return
                 result = await self.transport.run_supervisor_cmd(
                     {'action': 'stop_job', 'job_id': trial, 'estop': False})

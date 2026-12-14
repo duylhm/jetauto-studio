@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
+from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 import pytest
 import yaml
@@ -533,3 +534,96 @@ async def test_disarm_cancelled_during_zero_still_cleans_trial(lab):
         await lab.coord.disarm()
     assert lab.coord.state == "DISARMED"
     assert_trial_released(lab, trial)
+
+
+def fail_model_stop(lab, trial, failure):
+    run = lab.robot.run_supervisor_cmd
+
+    async def unconfirmed(payload):
+        if payload["action"] == "stop_job" and payload["job_id"] == trial.trial_id:
+            lab.robot.supervisor_cmds.append(payload)
+            if failure == "exception":
+                raise RuntimeError("Model stop unavailable")
+            return {"ok": False, "job": lab.robot.jobs[trial.trial_id].copy()}
+        if payload["action"] == "stop_all":
+            lab.robot.supervisor_cmds.append(payload)
+            for job in lab.robot.jobs.values():
+                if job["role"] != "recorder":
+                    job["state"] = "STOPPED"
+            return {"ok": True, "jobs": lab.robot.jobs.copy()}
+        return await run(payload)
+
+    lab.robot.run_supervisor_cmd = unconfirmed
+
+
+def assert_trial_claims_retained(lab, trial):
+    assert trial.stopping and not trial.cleanup_complete
+    for resource in ["gpu_model_slot", "camera_rgb", "lidar_scan", "motion_lease", "bag_io"]:
+        with pytest.raises(ResourceBusyError):
+            lab.app.state.runner_manager.claims.acquire("next", [resource])
+
+
+@pytest.mark.parametrize("transition, expected", [("estop", "ESTOP_LATCHED"), ("disarm", "DISARMED")])
+@pytest.mark.parametrize("failure", ["response", "exception"])
+async def test_safety_stop_survives_unconfirmed_model_stop(lab, transition, expected, failure):
+    trial = await running_trial(lab)
+    fail_model_stop(lab, trial, failure)
+    events = []
+    lab.coord.broadcast = lambda event: collect_event(events, event)
+
+    response = await lab.client.post("/api/safety/" + transition)
+
+    assert response.status_code == 200
+    assert response.json()["safety_state"] == lab.coord.state == expected
+    assert any(e.get("type") == "safety.state" and e.get("safety_state") == expected for e in events)
+    if transition == "estop":
+        assert {"action": "stop_all", "estop": True} in lab.robot.supervisor_cmds
+        assert lab.robot.jobs[trial.trial_id]["state"] == "STOPPED"
+    else:
+        assert lab.robot.jobs[trial.trial_id]["state"] == "RUNNING"
+    assert_trial_claims_retained(lab, trial)
+
+
+@pytest.mark.parametrize("failure", ["response", "exception"])
+async def test_manual_override_rejects_unconfirmed_managed_trial_stop(lab, failure):
+    trial = await running_trial(lab)
+    fail_model_stop(lab, trial, failure)
+
+    with pytest.raises(HTTPException) as rejected:
+        await lab.coord.manual_override("ctrl", lab.body["control_lease_id"])
+
+    assert rejected.value.status_code == 409
+    assert lab.coord.state != "ARMED_MANUAL"
+    assert_trial_claims_retained(lab, trial)
+
+
+async def test_estop_stop_all_and_broadcast_do_not_wait_for_trial_cleanup(lab):
+    trial = await running_trial(lab)
+    run = lab.robot.run_supervisor_cmd
+    stopping, stopped_all, broadcast, release = (asyncio.Event() for _ in range(4))
+
+    async def delayed_stop(payload):
+        if payload["action"] == "stop_job" and payload["job_id"] == trial.trial_id:
+            stopping.set()
+            await release.wait()
+        if payload["action"] == "stop_all":
+            assert payload["estop"] is True
+            lab.robot.supervisor_cmds.append(payload)
+            stopped_all.set()
+            return {"ok": True, "jobs": {}}
+        return await run(payload)
+
+    async def receive(event):
+        if event.get("type") == "safety.state" and event.get("safety_state") == "ESTOP_LATCHED":
+            broadcast.set()
+
+    lab.robot.run_supervisor_cmd = delayed_stop
+    lab.coord.broadcast = receive
+    task = asyncio.create_task(lab.client.post("/api/safety/estop"))
+    try:
+        await asyncio.wait_for(stopping.wait(), 2)
+        await asyncio.wait_for(asyncio.gather(stopped_all.wait(), broadcast.wait()), .5)
+    finally:
+        release.set()
+        response = await asyncio.wait_for(task, 2)
+    assert response.status_code == 200
