@@ -4,9 +4,11 @@ from collections import deque
 import inspect
 import json
 import math
+from pathlib import Path
 import time
 import uuid
 import websockets
+import yaml
 from app.models.schemas import TopicHealthStatus
 
 # Astra publishes CameraInfo with the RGB frame stamp. Keep raw pixels off
@@ -31,7 +33,7 @@ def robot_stamp(data):
 
 
 class RosbridgeClient:
-    def __init__(self, clock_fn=time.monotonic, wall_clock_fn=time.time):
+    def __init__(self, clock_fn=time.monotonic, wall_clock_fn=time.time, extrinsics_path: Path | None = None):
         self._clock = clock_fn
         self._wall_clock = wall_clock_fn
         self._ws = None
@@ -49,12 +51,29 @@ class RosbridgeClient:
         self._fault_pc_mono = None
         self._fault_robot_stamp = 0.0
         self.frame_count = 0
+        self._fallback_extrinsics = self._load_extrinsics(
+            extrinsics_path if extrinsics_path is not None else
+            Path(__file__).resolve().parents[1] / 'config' / 'robot_extrinsics.yaml')
+        self._transforms = {}
+        self._scan_frame = ''
         self._telemetry = {'odom': None, 'scan': None, 'waypoint': None,
-                           'extrinsics': {'dx': 0.0, 'dy': 0.0, 'yaw_offset_rad': 0.0}}
+                           'extrinsics': dict(self._fallback_extrinsics)}
         self._last_radar = float('-inf')
         self._state_version = 0
         self._state_changed = asyncio.Event()
         self._command_lock = asyncio.Lock()
+
+    @staticmethod
+    def _load_extrinsics(path):
+        fallback = dict(dx=0.0, dy=0.0, yaw_offset_rad=0.0)
+        try:
+            data = yaml.safe_load(path.read_text(encoding='utf-8'))
+            if isinstance(data, dict) and all(
+                    type(data.get(k)) in (int, float) and math.isfinite(data[k]) for k in fallback):
+                return {k: float(data[k]) for k in fallback}
+        except (OSError, ValueError, yaml.YAMLError, OverflowError):
+            pass
+        return fallback
 
     def set_callbacks(self, on_safety_state=None, on_runner_status=None, on_telemetry=None, on_disconnect=None):
         self._callbacks = dict(safety_state=on_safety_state, runner_status=on_runner_status,
@@ -81,6 +100,10 @@ class RosbridgeClient:
         self._stagnant = False
         self.latest_robot_safety_state = None
         self.frame_count = 0
+        self._transforms.clear()
+        self._scan_frame = ''
+        self._telemetry.update(odom=None, scan=None, waypoint=None, extrinsics=dict(self._fallback_extrinsics))
+        self._last_radar = float('-inf')
         self._ws = await websockets.connect(url, open_timeout=5, max_size=16 * 1024 * 1024)
         self.is_connected = True
         self._reader = asyncio.create_task(self._receive())
@@ -91,6 +114,9 @@ class RosbridgeClient:
                 if topic == CAMERA:
                     subscription['type'] = 'sensor_msgs/CameraInfo'
                 await self._send(subscription)
+            for topic in ('/tf', '/tf_static'):
+                await self._send({'op': 'subscribe', 'topic': topic, 'type': 'tf2_msgs/TFMessage',
+                                  'queue_length': 10, 'throttle_rate': 0})
             for topic in (PREFIX + 'cmd_vel_teleop', PREFIX + 'safety_cmd'):
                 await self._send({'op': 'advertise', 'topic': topic, 'type': 'std_msgs/String'})
         except Exception:
@@ -260,7 +286,7 @@ class RosbridgeClient:
                             await self._emit('safety_state', data)
                         else:
                             await self._emit('runner_status', data)
-                    elif topic in ('/odom', '/scan', '/waypoint'):
+                    elif topic in ('/odom', '/scan', '/waypoint', '/tf', '/tf_static'):
                         await self._radar(topic, msg)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue
@@ -286,14 +312,67 @@ class RosbridgeClient:
         return TopicHealthStatus(topic=topic, hz=round(hz, 5), age_sec=age,
                                  status='healthy' if hz >= 5 and age <= 1 else 'fault')
 
+    def _observe_transforms(self, msg):
+        for item in msg.get('transforms', []):
+            try:
+                parent = item['header']['frame_id'].lstrip('/')
+                child = item['child_frame_id'].lstrip('/')
+                t, q = item['transform']['translation'], item['transform']['rotation']
+                values = [t[k] for k in ('x', 'y', 'z')] + [q[k] for k in ('x', 'y', 'z', 'w')]
+                if (not parent or not child or parent == child
+                        or not all(type(v) in (int, float) and math.isfinite(v) for v in values)):
+                    continue
+                yaw = math.atan2(2*(q['w']*q['z'] + q['x']*q['y']), 1-2*(q['y']**2 + q['z']**2))
+                self._transforms[parent, child] = (t['x'], t['y'], yaw)
+            except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
+                continue
+
+    def _find_laser_transform(self, frame):
+        # A ROS parent->child transform maps child coordinates into parent.
+        graph = {}
+        for (parent, child), (x, y, yaw) in self._transforms.items():
+            graph.setdefault(parent, []).append((child, x, y, yaw))
+            c, s = math.cos(yaw), math.sin(yaw)
+            graph.setdefault(child, []).append((parent, -c*x-s*y, s*x-c*y, -yaw))
+        pending, visited = deque([('base_link', 0.0, 0.0, 0.0)]), {'base_link'}
+        while pending:
+            current, x, y, yaw = pending.popleft()
+            if current == frame:
+                return dict(dx=x, dy=y, yaw_offset_rad=yaw)
+            for child, tx, ty, angle in graph.get(current, []):
+                if child in visited:
+                    continue
+                c, s = math.cos(yaw), math.sin(yaw)
+                dx, dy = x + c*tx - s*ty, y + s*tx + c*ty
+                theta = math.atan2(math.sin(yaw+angle), math.cos(yaw+angle))
+                if all(math.isfinite(v) for v in (dx, dy, theta)):
+                    visited.add(child)
+                    pending.append((child, dx, dy, theta))
+        return None
+
+    def _resolve_laser_extrinsics(self, scan_frame_id: str):
+        return self._find_laser_transform(scan_frame_id.lstrip('/')) or dict(self._fallback_extrinsics)
+
+    def _refresh_extrinsics(self):
+        frame = self._scan_frame
+        if not frame:
+            frame = next((name for name in ('lidar_frame', 'laser_frame', 'laser', 'base_laser_link')
+                          if self._find_laser_transform(name) is not None), '')
+        self._telemetry['extrinsics'] = self._resolve_laser_extrinsics(frame)
+
     async def _radar(self, topic, msg):
-        if topic == '/odom':
+        if topic in ('/tf', '/tf_static'):
+            self._observe_transforms(msg)
+            self._refresh_extrinsics()
+        elif topic == '/odom':
             pose, twist = msg['pose']['pose'], msg['twist']['twist']
             q = pose['orientation']
             self._telemetry['odom'] = dict(x=pose['position']['x'], y=pose['position']['y'],
                 yaw_rad=math.atan2(2*(q['w']*q['z']+q['x']*q['y']), 1-2*(q['y']**2+q['z']**2)),
                 vx=twist['linear']['x'], wz=twist['angular']['z'], stamp_sec=self._stamp(msg))
         elif topic == '/scan':
+            self._scan_frame = msg['header'].get('frame_id', '').lstrip('/')
+            self._refresh_extrinsics()
             stamp = self._stamp(msg)
             if (not math.isfinite(stamp) or stamp <= 0 or stamp > self._wall_clock() + MAX_CLOCK_SKEW_SEC
                     or (self._scan_samples and stamp <= self._scan_samples[-1][1])):

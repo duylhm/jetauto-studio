@@ -110,6 +110,15 @@ class ProfileRegistry:
     def get_profile(self, profile_id: str) -> ProfileDefinition:
         return self._profiles[profile_id].model_copy(deep=True)
 
+    def collect_robot_path_checks(self, profile_id: str, user_params: dict[str, Any]) -> list[dict[str, Any]]:
+        # Lexical validation on Windows cannot resolve Linux symlinks. Send
+        # every declared robot path to the supervisor for realpath admission.
+        profile = self.get_profile(profile_id)
+        return [dict(root=posixpath.normpath(param.root),
+                     path=_resolve(param, user_params.get(param.key, param.default)),
+                     directory=param.widget == "robot_dir")
+                for param in profile.parameters if param.widget in ("robot_file", "robot_dir")]
+
     def build_process_specs(self, profile_id: str, user_params: dict[str, Any]) -> list[ResolvedProcessSpec]:
         profile = self.get_profile(profile_id)
         if user_params.keys() - {param.key for param in profile.parameters}:

@@ -261,6 +261,46 @@ async def start(lab):
     return task
 
 
+@pytest.mark.parametrize("reject_symlink", [False, True])
+async def test_launch_forwards_all_robot_path_checks_before_arming(lab, tmp_path, reject_symlink):
+    raw = yaml.safe_load((ROOT / "profiles/vint_short_horizon.yaml").read_text(encoding="utf-8"))
+    raw["parameters"].append(dict(key="data_dir", label="Data directory", widget="robot_dir",
+                                  root=DEPLOY + "/data/../data", default=".", required=True))
+    profile_dir = tmp_path / "profiles"
+    profile_dir.mkdir()
+    (profile_dir / "profile.yaml").write_text(yaml.safe_dump(raw), encoding="utf-8")
+    manager = lab.app.state.runner_manager
+    manager.registry = ProfileRegistry(profile_dir, ROOT / "contracts/profile.schema.json")
+    lab.body["parameters"] = {"goal": "linked.png"}
+    expected = [dict(root=GOALS, path=GOALS + "/linked.png", directory=False),
+                dict(root=DEPLOY + "/data", path=DEPLOY + "/data", directory=True)]
+    run = lab.robot.run_supervisor_cmd
+
+    async def supervisor(payload):
+        if payload["action"] == "start_job":
+            assert payload.get("path_checks") == expected
+            if reject_symlink:
+                lab.robot.supervisor_cmds.append(payload)
+                return {"ok": False, "error": "Resolved path outside root"}
+        if payload["action"] == "stop_job" and payload["job_id"] not in lab.robot.jobs:
+            return {"ok": True, "job": {"state": "STOPPED"}}
+        return await run(payload)
+
+    lab.robot.run_supervisor_cmd = supervisor
+    if reject_symlink:
+        response = await lab.client.post(PROFILE + "/launch", json=lab.body)
+        assert response.status_code == 409
+        assert lab.coord.state == "DISARMED"
+        assert not any(c["command"].startswith("ARM_") for c in lab.ros.safety_cmds)
+        assert not lab.ros.teleop_Log or all(c["v"] == c["w"] == 0 for c in lab.ros.teleop_Log)
+    else:
+        trial = await running_trial(lab)
+        starts = [c for c in lab.robot.supervisor_cmds if c["action"] == "start_job"]
+        assert len(starts) == 2
+        assert all(c["path_checks"] == expected for c in starts)
+        await manager.stop(trial.trial_id)
+
+
 async def test_only_matching_real_ready_can_arm_and_stop_then_relaunch(lab):
     lab.robot.metrics.mem_available_mib = 900
     lab.robot.metrics.disk_free_mib = 1536

@@ -336,6 +336,54 @@ async def test_reconnect_forces_disarmed_from_armed_but_preserves_latches(tmp_pa
     assert cleared.safety_state == SafetyState.DISARMED
 
 
+@pytest.mark.parametrize("autonomous", [False, True])
+@pytest.mark.parametrize("clear_stamp", [900, 1000, 3000, None])
+async def test_clear_after_arm_reconciles_restart_only_with_ordered_ack(tmp_path, autonomous, clear_stamp):
+    transport, ros = FakeTransport(), FakeRosbridge()
+    app = create_app(settings_for(tmp_path), transport=transport, rosbridge=ros)
+    coord = app.state.safety_coordinator
+    coord.claim_control("owner")
+
+    async def command(command, expected_state, before_send=None, **fields):
+        if before_send:
+            before_send()
+        ack = dict(state=expected_state, session_epoch=fields.get("session_epoch", 1),
+                   generation_id=fields.get("generation_id", 0), active_trial_id=fields.get("trial_id"))
+        stamp = clear_stamp if command == "CLEAR_LATCH" else 1000
+        if stamp is not None:
+            ack["stamp_ms"] = stamp
+        await coord.on_robot_state(ack)
+        return ack
+
+    ros.command_and_wait = command
+    if autonomous:
+        await coord.arm_autonomous("trial", 1, lambda: None)
+        await coord.trigger_fault("camera stalled")
+        ros.camera_health_snapshot = TopicHealthStatus(topic="/astra_cam/rgb/camera_info",
+                                                       hz=25, age_sec=.04, status="healthy")
+    else:
+        await coord.arm_manual("owner")
+        await coord.trigger_estop()
+    if clear_stamp is not None and clear_stamp <= 1000:
+        with pytest.raises(HTTPException) as rejected:
+            await coord.clear_latch("owner", True, True)
+        assert rejected.value.status_code == 409
+        with pytest.raises(HTTPException):
+            await coord.verify_safe_to_restart_ros()
+        return
+    await coord.clear_latch("owner", True, True)
+    assert coord.state == SafetyState.DISARMED
+    assert coord.disarm_confirmed
+    assert coord.robot_reported_state == SafetyState.DISARMED
+    await coord.verify_safe_to_restart_ros()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+                           headers=AUTH_HEADERS) as client:
+        response = await client.post("/api/robot/restart-ros")
+    assert response.status_code == 200
+    assert response.json()["restarted"] is True
+    assert transport.restarted_services == ["start_app_node.service"]
+
+
 async def test_restart_ros_returns_409_while_armed_and_200_when_disarmed_or_latched(tmp_path: Path):
     transport = FakeTransport(connected=True)
     rosbridge = FakeRosbridge(connected=True)
