@@ -287,7 +287,8 @@ class SafetyGateCore(object):
 
             self._cmd_v = _clamp(vf, -self._max_v, self._max_v)
             self._cmd_w = _clamp(wf, -self._max_w, self._max_w)
-            self._lease_expiry_mono = now + self._auto_lease_sec
+            remaining_obs_sec = max(0.0, self._max_obs_age_sec - age_f)
+            self._lease_expiry_mono = now + min(self._auto_lease_sec, remaining_obs_sec)
 
     def manual_override(self, session_epoch, lease_id):
         # type: (int, str) -> Tuple[bool, str]
@@ -466,36 +467,42 @@ def compute_obs_age_from_payload(
     if not isinstance(payload, dict):
         return float("nan")
 
-    if "obs_age_sec" in payload and payload["obs_age_sec"] is not None:
+    age_val = None
+    if payload.get("obs_age_sec") is not None:
         try:
             age_val = float(payload["obs_age_sec"])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return float("nan")
-        if not math.isfinite(age_val):
+        if not math.isfinite(age_val) or age_val < 0.0:
             return float("nan")
-        return age_val
 
-    if "obs_stamp" not in payload or payload["obs_stamp"] is None:
-        return -1.0
+    if payload.get("obs_stamp") is None:
+        return age_val if age_val is not None else -1.0
 
     try:
         obs_stamp = float(payload["obs_stamp"])
         now_f = float(now_sec)
-        tol_f = max(0.0, float(future_skew_tol_sec))
-    except (TypeError, ValueError):
+        tol_f = float(future_skew_tol_sec)
+    except (TypeError, ValueError, OverflowError):
         return float("nan")
 
     if (not math.isfinite(obs_stamp)) or (not math.isfinite(now_f)) or (not math.isfinite(tol_f)):
         return float("nan")
     if obs_stamp <= 0.0:
         return -1.0
+    tol_f = max(0.0, tol_f)
 
     raw_age = now_f - obs_stamp
     if raw_age < 0.0:
         if obs_stamp <= (now_f + tol_f):
-            return 0.0
+            raw_age = 0.0
+        else:
+            return raw_age
+    if age_val is None:
         return raw_age
-    return raw_age
+    if raw_age - age_val > max(0.25, tol_f):
+        return float("nan")
+    return max(age_val, raw_age)
 
 
 def _query_ros_cmd_vel_publishers(rosgraph_mod, topic_name):

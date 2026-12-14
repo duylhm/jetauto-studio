@@ -2,6 +2,8 @@
 import json
 import math
 
+import pytest
+
 from robot_side import safety_constants as sc
 from robot_side.motion_safety_gate import SafetyGateCore, compute_obs_age_from_payload
 
@@ -18,6 +20,51 @@ class FakeClock(object):
     def advance(self, dt):
         # type: (float) -> None
         self.t += float(dt)
+
+
+def test_auto_lease_ends_when_selected_observation_becomes_stale():
+    clock = FakeClock()
+    gate = SafetyGateCore(clock_fn=clock)
+    assert gate.arm_autonomous("trial", 1, True, True, [])[0]
+    gate.on_auto_cmd(.1, .2, "trial", 1, .95)
+    clock.advance(.04)
+    assert gate.tick() == (.1, 0.0, .2)
+    clock.advance(.02)
+    assert gate.tick() == (0.0, 0.0, 0.0)
+    assert gate.state == "FAULT_LOCKED"
+
+
+@pytest.mark.parametrize("stamp", [0, -1, math.nan, math.inf, "bad", 101, 98])
+def test_explicit_age_cannot_mask_invalid_or_stale_stamp(stamp):
+    age = compute_obs_age_from_payload(dict(obs_age_sec=.1, obs_stamp=stamp), 100)
+    gate = SafetyGateCore(clock_fn=FakeClock())
+    assert gate.arm_autonomous("trial", 1, True, True, [])[0]
+    gate.on_auto_cmd(.1, .2, "trial", 1, age)
+    assert gate.state == "FAULT_LOCKED"
+    assert gate.tick() == (0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize("age", [-.1, math.nan, math.inf, "bad"])
+def test_valid_stamp_cannot_mask_invalid_explicit_age(age):
+    result = compute_obs_age_from_payload(dict(obs_age_sec=age, obs_stamp=99.9), 100)
+    assert not math.isfinite(result) or result < 0
+
+
+@pytest.mark.parametrize("payload,expected", [
+    (dict(obs_age_sec=.1, obs_stamp=99.8), .2),
+    (dict(obs_age_sec=.3, obs_stamp=99.8), .3),
+    (dict(obs_age_sec=None, obs_stamp=99.8), .2),
+    (dict(obs_age_sec=.2, obs_stamp=None), .2),
+    (dict(obs_age_sec=None, obs_stamp=None), -1),
+    (dict(obs_age_sec=.1, obs_stamp=100.02), .1),
+])
+def test_age_uses_conservative_valid_evidence(payload, expected):
+    assert compute_obs_age_from_payload(payload, 100) == pytest.approx(expected)
+
+
+def test_inconsistent_understated_age_faults_even_with_recent_stamp():
+    age = compute_obs_age_from_payload(dict(obs_age_sec=.01, obs_stamp=99.2), 100)
+    assert not math.isfinite(age) or age < 0
 
 
 def test_rejects_arm_when_competing_cmd_vel_publisher_exists():  # Review Focus #2
@@ -161,10 +208,10 @@ def test_autonomous_guards_readiness_obs_age_generation_and_lease_timeout():
     assert gate.state == "FAULT_LOCKED"
     assert gate.tick() == (0.0, 0.0, 0.0)
 
-    # Clear latch and test 1000 ms autonomous waypoint lease expiry -> FAULT_LOCKED
+    # Clear latch and test the 1000 ms maximum with a zero-age observation.
     assert gate.clear_latch(keys_idle=True, fault_resolved=True)[0]
     assert gate.arm_autonomous("t2", 4, True, True, [])[0]
-    gate.on_auto_cmd(0.15, 0.0, "t2", 4, obs_age_sec=0.10)
+    gate.on_auto_cmd(0.15, 0.0, "t2", 4, obs_age_sec=0.0)
     clock.advance(0.95)
     assert gate.tick() == (0.15, 0.0, 0.0)
     clock.advance(0.10)  # total 1.05 s > 1.000 s lease without refresh

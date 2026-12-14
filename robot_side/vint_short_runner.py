@@ -45,9 +45,16 @@ class RunnerReadinessTracker:
 class ShortHorizonRunner:
     def __init__(self, infer, goal, context_size, trial_id, generation_id,
                  publish_waypoint, publish_status, clock_fn=time.monotonic,
-                 max_v=MAX_V, frame_rate=DEFAULT_FRAME_RATE_HZ):
+                 max_v=MAX_V, frame_rate=DEFAULT_FRAME_RATE_HZ,
+                 close_threshold=2.5, confirm_frames=2):
         if not 0 < max_v <= MAX_V or not 1 <= frame_rate <= 10:
             raise ValueError("Invalid velocity or frame rate")
+        self.close_threshold = float(close_threshold)
+        self.confirm_frames = int(confirm_frames)
+        if not 0.5 <= self.close_threshold <= 10.0 or self.confirm_frames < 1:
+            raise ValueError("Invalid goal confirmation configuration")
+        self.close_hits = 0
+        self.reached_goal = False
         self.infer, self.goal = infer, goal
         self.trial_id, self.generation_id = trial_id, generation_id
         self.publish_waypoint, self.publish_status = publish_waypoint, publish_status
@@ -65,7 +72,8 @@ class ShortHorizonRunner:
 
     def status(self, state, reason=""):
         self.publish_status(dict(state=state, trial_id=self.trial_id,
-                                 generation_id=self.generation_id, reason=reason))
+                                 generation_id=self.generation_id, reason=reason,
+                                 close_hits=self.close_hits, confirm_frames=self.confirm_frames))
 
     def fail(self, reason):
         if not self.fault:
@@ -99,7 +107,7 @@ class ShortHorizonRunner:
 
     def step(self):
         with self.lock:
-            if self.fault:
+            if self.fault or self.reached_goal:
                 return None
             now = self.clock()
             if not self.context:
@@ -129,18 +137,43 @@ class ShortHorizonRunner:
         with self.lock:
             now = self.clock()
             ok, reason = self.guard.validate_post_inference(stamp, capture_mono, now)
+            if self.reached_goal:
+                return None
             if self.fault or not ok:
                 self.fail(reason)
                 return None
             if not self.camera_rate_proven(now):
                 self.fail("camera rate below 5.0 Hz after inference")
                 return None
+            distance = None
+            waypoint = prediction
+            if isinstance(prediction, dict):
+                waypoint = prediction.get("waypoint")
+                distance = prediction.get("distance")
+            elif (isinstance(prediction, tuple) and len(prediction) == 2 and
+                  isinstance(prediction[0], (list, tuple))):
+                waypoint, distance = prediction
+            if distance is not None:
+                try:
+                    distance = float(distance)
+                    if not math.isfinite(distance):
+                        raise ValueError("non-finite distance")
+                except (TypeError, ValueError, OverflowError):
+                    self.fail("Invalid distance prediction")
+                    return None
             try:
-                values = [float(v) for v in prediction]
+                values = [float(v) for v in waypoint]
                 if len(values) not in (2, 4) or not all(math.isfinite(v) for v in values):
                     raise ValueError("Invalid waypoint prediction")
             except (TypeError, ValueError, OverflowError) as exc:
                 self.fail(str(exc))
+                return None
+            self.tracker.on_fresh_inference_completed()
+            if distance is not None:
+                self.close_hits = self.close_hits + 1 if distance <= self.close_threshold else 0
+            if self.close_hits >= self.confirm_frames:
+                self.reached_goal = True
+                self.status("REACHED_GOAL", "goal reached")
                 return None
             pkt = dict(dx=values[0] * self.spacing, dy=values[1] * self.spacing,
                        hx=values[2] if len(values) == 4 else 1.0,
@@ -148,7 +181,6 @@ class ShortHorizonRunner:
                        trial_id=self.trial_id, generation_id=self.generation_id,
                        obs_stamp=stamp, obs_arrival_mono=arrival, obs_age_at_arrival_sec=header_age,
                        expiry_mono=capture_mono + 1.0)
-            self.tracker.on_fresh_inference_completed()
             self.status(self.tracker.state)
             self.publish_waypoint(pkt)
             return pkt
@@ -189,6 +221,8 @@ def main():
         status_pub.publish(String(data=json.dumps(payload)))
         if payload["state"] == "FAULT":
             safety_pub.publish(String(data=json.dumps(dict(command="FAULT", reason=payload["reason"]))))
+        elif payload["state"] == "REACHED_GOAL":
+            safety_pub.publish(String(data=json.dumps(dict(command="DISARM", reason="reached_goal"))))
 
     status(dict(state="LOADING", trial_id=args.trial_id, generation_id=args.generation_id))
     bridge = CvBridge()
@@ -205,7 +239,8 @@ def main():
                                    args.generation_id,
                                    lambda pkt: waypoint_pub.publish(String(data=json.dumps(pkt))), status,
                                    max_v=float(robot.get("max_v", MAX_V)),
-                                   frame_rate=float(robot.get("frame_rate", DEFAULT_FRAME_RATE_HZ)))
+                                   frame_rate=float(robot.get("frame_rate", DEFAULT_FRAME_RATE_HZ)),
+                                   close_threshold=args.close_threshold, confirm_frames=args.confirm_frames)
         status(dict(state="CONTEXT_FILLING", trial_id=args.trial_id, generation_id=args.generation_id))
 
         def observe(msg):
@@ -226,7 +261,8 @@ def main():
         rospy.Subscriber(TOPIC_CAMERA_RGB, Image, observe, queue_size=1)
         rate = rospy.Rate(float(robot.get("frame_rate", DEFAULT_FRAME_RATE_HZ)))
         while not rospy.is_shutdown() and not runner.fault:
-            runner.step()
+            if not runner.reached_goal:
+                runner.step()
             rate.sleep()
     except Exception as exc:
         status(dict(state="FAULT", trial_id=args.trial_id, generation_id=args.generation_id, reason=str(exc)))

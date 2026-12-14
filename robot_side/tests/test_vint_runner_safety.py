@@ -25,6 +25,187 @@ def prime_camera(runner, stamp=10.0, arrival=50.0):
         runner.on_observation("image", stamp + offset, arrival + offset)
 
 
+@pytest.mark.parametrize("as_tuple", [False, True])
+def test_goal_confirmation_resets_then_latches_without_more_waypoints(as_tuple):
+    now, outputs, statuses, calls = [50.0], [], [], []
+    distances = iter([1.5, 3.0, 1.5, 1.5])
+    def infer(context, goal):
+        calls.append(context)
+        distance = next(distances)
+        return ([1, 0], distance) if as_tuple else dict(waypoint=[1, 0], distance=distance)
+    runner = ShortHorizonRunner(infer, None, 0, "trial", 1, outputs.append,
+                                statuses.append, clock_fn=lambda: now[0],
+                                close_threshold=1.5, confirm_frames=2)
+    prime_camera(runner)
+    for i, hits in enumerate([1, 0, 1, 2]):
+        now[0] = 50.0 + i * .1
+        if i:
+            runner.on_observation("next", 10.0 + i * .1)
+        result = runner.step()
+        assert runner.close_hits == hits
+        assert statuses[-1]["close_hits"] == hits
+        assert statuses[-1]["confirm_frames"] == 2
+        assert (result is None) == (i == 3)
+    assert runner.reached_goal and not runner.fault
+    assert statuses[-1]["state"] == "REACHED_GOAL"
+    assert statuses[-1]["reason"] == "goal reached"
+    assert len(outputs) == 3
+    now[0] += 10
+    assert runner.step() is None
+    assert len(calls) == 4 and len(outputs) == 3
+
+
+@pytest.mark.parametrize("distance", [math.nan, math.inf, -math.inf, "bad"])
+def test_invalid_distance_faults_without_waypoint(distance):
+    outputs, statuses = [], []
+    runner = ShortHorizonRunner(lambda c, g: dict(waypoint=[1, 0], distance=distance),
+                                None, 0, "trial", 1, outputs.append, statuses.append,
+                                clock_fn=lambda: 50.0)
+    prime_camera(runner)
+    assert runner.step() is None
+    assert runner.fault == "Invalid distance prediction"
+    assert not outputs
+
+
+@pytest.mark.parametrize("threshold,frames", [(math.nan, 2), (.49, 2), (10.1, 2), (2.5, 0)])
+def test_invalid_goal_confirmation_configuration_is_rejected(threshold, frames):
+    with pytest.raises(ValueError):
+        ShortHorizonRunner(lambda c, g: [1, 0], None, 0, "trial", 1,
+                           lambda p: None, lambda p: None,
+                           close_threshold=threshold, confirm_frames=frames)
+
+
+def test_stale_inference_cannot_confirm_goal():
+    now, outputs, statuses = [50.0], [], []
+    def infer(context, goal):
+        now[0] += 1.1
+        return dict(waypoint=[1, 0], distance=0)
+    runner = ShortHorizonRunner(infer, None, 0, "trial", 1, outputs.append,
+                                statuses.append, clock_fn=lambda: now[0], confirm_frames=1)
+    prime_camera(runner)
+    assert runner.step() is None
+    assert runner.fault and not runner.reached_goal and runner.close_hits == 0
+    assert not outputs
+
+
+def test_load_vint_returns_selected_waypoint_and_distance(monkeypatch):
+    from robot_side import vint_core as module
+    class Tensor:
+        def __init__(self, value):
+            self.value = value
+        def __getitem__(self, index):
+            return Tensor(self.value[index])
+        def __float__(self):
+            return float(self.value)
+        def detach(self):
+            return self
+        def cpu(self):
+            return self
+        def numpy(self):
+            return self
+        def reshape(self, *args):
+            return self
+        def tolist(self):
+            return self.value
+        def to(self, device):
+            return self
+    class Model:
+        def eval(self):
+            pass
+        def __call__(self, obs, target):
+            return Tensor([[1.25]]), Tensor([[[9, 9], [2, 3]]])
+    class NoGrad:
+        def __enter__(self):
+            pass
+        def __exit__(self, *args):
+            pass
+    torch = types.ModuleType("torch")
+    torch.device, torch.no_grad = lambda name: name, NoGrad
+    torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    utils = types.ModuleType("utils")
+    utils.load_model = lambda *args: Model()
+    utils.transform_images = lambda *args, **kwargs: Tensor([])
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "utils", utils)
+    monkeypatch.setattr(module, "load_model_config", lambda name: (dict(image_size=96), "model.pth"))
+    monkeypatch.setattr(module, "deployment_paths", lambda: dict(src="unused"))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    config, infer = module.load_vint("vint", waypoint=1)
+    assert infer(["image"], "goal") == dict(waypoint=[2, 3], distance=1.25)
+
+
+def test_main_disarms_on_goal_and_remains_idle_until_shutdown(tmp_path, monkeypatch):
+    from robot_side import vint_short_runner as module
+    pil = types.ModuleType("PIL")
+    pil.Image = types.SimpleNamespace(open=lambda path: types.SimpleNamespace(convert=lambda mode: "goal"),
+                                      fromarray=lambda value: "image")
+    monkeypatch.setitem(sys.modules, "PIL", pil)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/robot.yaml").write_text("max_v: 0.22\nframe_rate: 4\n")
+    goal = tmp_path / "goal.png"
+    monkeypatch.setenv("VINT_DEPLOY_DIR", str(tmp_path))
+    monkeypatch.setattr(module, "resolve_goal_path", lambda path: str(goal))
+    monkeypatch.setattr(sys, "argv", ["runner", "--goal", "goal.png",
+                                     "--close-threshold", "1.5", "--confirm-frames", "3"])
+    now, calls, messages, callback, cycles = [50.0], [], [], [], [0]
+    distances = iter([2.0, 1.0, 1.0, 1.0])
+    def infer(context, goal):
+        calls.append(context)
+        return dict(waypoint=[1, 0], distance=next(distances))
+    monkeypatch.setattr(module, "load_vint", lambda *a, **kw: (dict(context_size=0), infer))
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    runner_class = module.ShortHorizonRunner
+    def runner_with_clock(*args, **kwargs):
+        kwargs["clock_fn"] = lambda: now[0]
+        return runner_class(*args, **kwargs)
+    monkeypatch.setattr(module, "ShortHorizonRunner", runner_with_clock)
+    class String:
+        def __init__(self, data):
+            self.data = data
+    class Publisher:
+        def __init__(self, topic, *args, **kwargs):
+            self.topic = topic
+        def publish(self, msg):
+            messages.append((self.topic, json.loads(msg.data)))
+    def observe(stamp):
+        callback[0](types.SimpleNamespace(header=types.SimpleNamespace(
+            stamp=types.SimpleNamespace(to_sec=lambda: stamp))))
+    def subscribe(topic, cls, cb, **kwargs):
+        callback.append(cb)
+        for i in range(5):
+            now[0] = 49.6 + i * .1
+            observe(9.6 + i * .1)
+    class Rate:
+        def __init__(self, hz):
+            pass
+        def sleep(self):
+            cycles[0] += 1
+            if cycles[0] <= 3:
+                now[0] += .1
+                observe(10.0 + cycles[0] * .1)
+    ros = types.ModuleType("rospy")
+    ros.init_node = lambda *a, **kw: None
+    ros.Publisher, ros.Subscriber, ros.Rate = Publisher, subscribe, Rate
+    ros.is_shutdown = lambda: cycles[0] >= 6
+    ros.get_time = lambda: now[0] - 40.0 + .001
+    sensor = types.ModuleType("sensor_msgs.msg")
+    sensor.Image = object
+    msgs = types.ModuleType("std_msgs.msg")
+    msgs.String = String
+    bridge = types.ModuleType("cv_bridge")
+    bridge.CvBridge = lambda: types.SimpleNamespace(imgmsg_to_cv2=lambda *a: None)
+    for name, value in [("rospy", ros), ("sensor_msgs.msg", sensor),
+                        ("std_msgs.msg", msgs), ("cv_bridge", bridge)]:
+        monkeypatch.setitem(sys.modules, name, value)
+    module.main()
+    assert cycles[0] == 6 and len(calls) == 4
+    assert len([p for topic, p in messages if topic == module.TOPIC_WAYPOINT]) == 3
+    assert [p for topic, p in messages if topic == module.TOPIC_SAFETY_CMD] == [
+        dict(command="DISARM", reason="reached_goal")]
+    reached = [p for topic, p in messages if p.get("state") == "REACHED_GOAL"]
+    assert len(reached) == 1 and reached[0]["close_hits"] == reached[0]["confirm_frames"] == 3
+
+
 def test_drops_waypoint_when_post_inference_age_exceeds_1s_or_stamp_stagnant():
     fg = FreshnessGuard(max_age_sec=1.0)
     assert fg.record_observation(10.0, 50.0)
@@ -81,11 +262,11 @@ def test_command_json_is_accepted_by_real_gate_with_original_observation_age():
     payload = json.loads(json.dumps(command_payload(pkt, (.1, .2), 100.5)))
     assert payload["trial_id"] == "trial" and payload["generation_id"] == 1
     assert payload["obs_stamp"] == 10.0
-    assert compute_obs_age_from_payload(payload, 9999) == .5
+    assert compute_obs_age_from_payload(payload, 10.5) == .5
     gate = SafetyGateCore(clock_fn=lambda: 100.5)
     assert gate.arm_autonomous("trial", 1, True, True, ["/JETAUTO_SAFETY_GATE"])[0]
     gate.on_auto_cmd(payload["v"], payload["w"], payload["trial_id"],
-                     payload["generation_id"], compute_obs_age_from_payload(payload, 9999))
+                     payload["generation_id"], compute_obs_age_from_payload(payload, 10.5))
     assert gate.tick() == (.1, 0.0, .2)
     assert command_payload(pkt, (.1, .2), 101.1)["v"] == 0
 

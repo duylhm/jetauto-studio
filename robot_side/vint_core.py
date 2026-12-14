@@ -93,7 +93,8 @@ def load_vint(model_name, waypoint=2):
             target = transform_images(goal, config["image_size"], center_crop=False).to(device)
             distances, waypoints = model(obs, target)
             trajectory = waypoints[0].detach().cpu().numpy()
-            return trajectory[waypoint].tolist()
+            dist_val = float(distances[0].detach().cpu().numpy().reshape(-1)[0])
+            return dict(waypoint=trajectory[waypoint].tolist(), distance=dist_val)
     return config, infer
 
 

@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -54,6 +55,150 @@ def _wait_until(predicate, timeout_sec=3.0, poll_sec=0.03):
             return True
         time.sleep(poll_sec)
     return bool(predicate())
+
+
+@pytest.mark.parametrize("candidate,directory,allowed", [
+    ("root", False, False), ("root", True, True),
+    ("root/file", False, True), ("outside/file", False, False),
+    ("root-suffix/file", False, False),
+])
+def test_start_job_enforces_resolved_path_containment(tmp_path, candidate, directory, allowed):
+    marker = tmp_path / "spawned"
+    sup = JobSupervisorCore(str(tmp_path / "state"))
+    kwargs = dict(job_id="checked", role="controller", stop_policy="SIGINT_THEN_TERM",
+                  argv=[sys.executable, "-c", "open({!r}, 'w').close()".format(str(marker))],
+                  cwd=str(tmp_path), env={}, path_checks=[dict(
+                      root=str(tmp_path / "root"), path=str(tmp_path / candidate), directory=directory)])
+    if not allowed:
+        with pytest.raises(ValueError, match="Resolved robot path escapes declared root"):
+            sup.start_job(**kwargs)
+        assert not marker.exists() and not (tmp_path / "state/jobs/checked.json").exists()
+    else:
+        sup.start_job(**kwargs)
+        assert _wait_until(marker.exists)
+        assert _wait_until(lambda: sup.reconcile_jobs()["checked"]["state"] == "EXITED")
+
+
+def test_start_job_rejects_symlink_escape_before_spawn(tmp_path):
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    try:
+        os.symlink(str(outside), str(root / "link"), target_is_directory=True)
+    except OSError as exc:
+        pytest.skip("Symlink creation unavailable: {}".format(exc))
+    sup = JobSupervisorCore(str(tmp_path / "state"))
+    with pytest.raises(ValueError, match="Resolved robot path escapes declared root"):
+        sup.start_job("escape", "controller", [sys.executable, "-c", "pass"],
+                      str(tmp_path), {}, "SIGINT_THEN_TERM", path_checks=[dict(
+                          root=str(root), path=str(root / "link/file"))])
+    assert not (tmp_path / "state/jobs/escape.json").exists()
+
+
+def test_cli_rejects_path_escape_before_spawning(tmp_path):
+    marker = tmp_path / "spawned"
+    payload = dict(
+        action="start_job", state_dir=str(tmp_path / "state"), job_id="escape",
+        role="controller", stop_policy="SIGINT_THEN_TERM", cwd=str(tmp_path), env={},
+        argv=[sys.executable, "-c", "open({!r}, 'w').close()".format(str(marker))],
+        path_checks=[dict(root=str(tmp_path / "root"), path=str(tmp_path / "elsewhere/file"))])
+    proc = subprocess.run([sys.executable, supervisor_module.__file__],
+                          input=json.dumps(payload).encode("utf-8"),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+    result = json.loads(proc.stdout.decode("utf-8"))
+    assert proc.returncode == 1 and not proc.stderr
+    assert not result["ok"]
+    assert "Resolved robot path escapes declared root" in result["error"]
+    assert not marker.exists()
+
+
+def test_resolved_symlink_target_is_checked_even_when_lexically_contained(tmp_path, monkeypatch):
+    root, link = str(tmp_path / "root"), str(tmp_path / "root/link/file")
+    realpath = os.path.realpath
+    monkeypatch.setattr(supervisor_module.os.path, "realpath",
+                        lambda path: str(tmp_path / "outside/file") if path == link else realpath(path))
+    sup = JobSupervisorCore(str(tmp_path / "state"))
+    with pytest.raises(ValueError, match="Resolved robot path escapes declared root"):
+        sup.start_job("escape", "controller", [sys.executable, "-c", "pass"], str(tmp_path),
+                      {}, "SIGINT_THEN_TERM", path_checks=[dict(root=root, path=link)])
+    assert not (tmp_path / "state/jobs/escape.json").exists()
+
+
+@pytest.mark.parametrize("poll_sec", [None, "0.05"])
+def test_detached_recorder_autonomously_finalizes_on_disk_drop(tmp_path, monkeypatch, poll_sec):
+    monkeypatch.delenv("JETAUTO_MONITOR_DISK_POLL_SEC", raising=False)
+    worker = _write_cli_recorder(tmp_path / "recorder.py")
+    worker.write_text(worker.read_text(encoding="utf-8").replace(
+        "os.replace(bag + '.active', bag)", "time.sleep(0.2)\nos.replace(bag + '.active', bag)"),
+        encoding="utf-8")
+    bag, signals, polls = tmp_path / "disk.bag", tmp_path / "signals", tmp_path / "polls"
+    repo_root = str(Path(__file__).resolve().parents[2])
+    wrapper = tmp_path / "disk_wrapper.py"
+    wrapper.write_text(
+        "import os, signal, sys\nsys.path.insert(0, {!r})\nfrom robot_side import job_supervisor as m\n".format(repo_root)
+        + "bag, signals, polls = {!r}, {!r}, {!r}\n".format(str(bag), str(signals), str(polls))
+        + "def disk_free(path):\n"
+        "    with open(polls, 'a') as fh:\n"
+        "        fh.write(path + '|' + os.environ.get('JETAUTO_MONITOR_AUTO_STOP_MIB', '')\n"
+        "                 + '|' + os.environ.get('JETAUTO_MONITOR_DISK_POLL_SEC', '') + '\\n')\n"
+        "    with open(polls) as fh:\n"
+        "        count = len(fh.readlines())\n"
+        "    return 1279 if count > 1 and os.path.exists(bag + '.active') else 1280\n"
+        "m.default_disk_free_mib = disk_free\n"
+        "original_signal = os.killpg if os.name == 'posix' else os.kill\n"
+        "def send_signal(pid, sig):\n"
+        "    with open(signals, 'a') as fh:\n"
+        "        fh.write(str(sig) + '\\n')\n"
+        "    if os.name == 'posix':\n"
+        "        original_signal(pid, sig)\n"
+        "    else:\n"
+        "        open(bag + '.release', 'w').close()\n"
+        "if os.name == 'posix':\n"
+        "    os.killpg = send_signal\n"
+        "else:\n"
+        "    os.kill = send_signal\n"
+        "m.__file__ = __file__\nsys.exit(m.main())\n",
+        encoding="utf-8")
+    try:
+        env = dict(JETAUTO_MONITOR_AUTO_STOP_MIB="0")
+        if poll_sec is not None:
+            env["JETAUTO_MONITOR_DISK_POLL_SEC"] = poll_sec
+        started = _call_supervisor_cli(dict(
+            action="start_job", state_dir=str(tmp_path / "state"), job_id="disk",
+            role="recorder", stop_policy="SIGINT_ONLY", cwd=str(tmp_path),
+            argv=[sys.executable, str(worker), str(bag), "0"],
+            env=env),
+            supervisor_script=wrapper)
+        assert started["ok"]
+        # No further supervisor invocation: the detached monitor owns the guard.
+        assert _wait_until(bag.exists, timeout_sec=6), "detached recorder did not finalize on low disk"
+        assert not (tmp_path / "disk.bag.active").exists()
+        exit_path = tmp_path / "state/jobs/disk.exit.json"
+        assert _wait_until(exit_path.exists)
+        assert json.loads(exit_path.read_text(encoding="utf-8"))["exit_code"] == 0
+        import signal
+        expected = signal.SIGINT if os.name == "posix" else signal.CTRL_BREAK_EVENT
+        assert signals.read_text().splitlines() == [str(expected)]
+        poll_lines = polls.read_text().splitlines()
+        assert len(poll_lines) >= 2  # Exactly 1280 MiB must not stop the recorder.
+        assert all(line.endswith("|1280|" + (poll_sec or "2.0")) for line in poll_lines)
+        assert all(line.startswith(str(tmp_path / "state/jobs")) for line in poll_lines)
+    finally:
+        (tmp_path / "disk.bag.release").write_text("release")
+
+
+def test_nine_argument_exec_monitor_cli_without_disk_config_remains_supported(tmp_path, monkeypatch):
+    monkeypatch.delenv("JETAUTO_MONITOR_AUTO_STOP_MIB", raising=False)
+    exit_path = tmp_path / "worker.exit.json"
+    child_executable = shutil.which("whoami")
+    assert child_executable is not None
+    argv = [sys.executable, supervisor_module.__file__, "--exec-monitor", str(exit_path),
+            "boot", str(tmp_path / "worker.log"), "1024", "1", "--", child_executable]
+    proc = subprocess.run(argv, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+    assert proc.returncode == 0 and not proc.stderr
+    assert json.loads(proc.stdout.decode("utf-8"))["ok"]
+    assert json.loads(exit_path.read_text(encoding="utf-8"))["exit_code"] == 0
 
 
 def test_start_job_spawns_new_session_and_records_identity(tmp_path):
