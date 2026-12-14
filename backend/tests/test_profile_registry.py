@@ -226,7 +226,7 @@ async def test_capture_containment_and_exclusive_create(lab):
 
 
 @pytest.mark.parametrize("failure", ["mem", "disk", "hz", "age", "publisher", "armed", "lease", "proof",
-                                     "busy", "no_bags", "skip_bag"])
+                                     "busy", "skip_bag"])
 async def test_launch_preflight_fails_before_start(lab, failure):
     if failure == "mem":
         lab.robot.metrics.mem_available_mib = 899
@@ -243,11 +243,9 @@ async def test_launch_preflight_fails_before_start(lab, failure):
     if failure == "lease":
         lab.body["client_id"] = "observer"
     if failure == "proof":
-        lab.body.pop("control_lease_id")
+        lab.body["control_lease_id"] = "wrong-proof"
     if failure == "busy":
         lab.app.state.runner_manager.claims.acquire("other", ["gpu_model_slot"])
-    if failure == "no_bags":
-        lab.app.state.runner_manager.bag_manager = None
     if failure == "skip_bag":
         lab.body["record_bag"] = False
     response = await lab.client.post(PROFILE + "/launch", json=lab.body)
@@ -379,3 +377,159 @@ async def test_controller_start_in_flight_is_not_a_process_exit(lab):
 async def test_invalid_params_returns_error_response_shape(lab):
     result = await lab.client.put("/api/robot/params", json=PARAMS | {"max_v": .35})
     assert result.status_code == 422 and isinstance(result.json()["detail"], str)
+
+
+async def running_trial(lab):
+    task = await start(lab)
+    await lab.ros._runner_status_cb(dict(lab.robot.ids, state="READY"))
+    response = await asyncio.wait_for(task, 2)
+    assert response.status_code == 200
+    return lab.app.state.runner_manager.trials[response.json()["trial_id"]]
+
+
+def assert_trial_released(lab, trial, *, estop=False):
+    assert trial.stopping and trial.state == "STOPPED"
+    assert trial.cleanup_complete
+    assert all(job["state"] == "STOPPED" for job in lab.robot.jobs.values())
+    stops = [cmd for cmd in lab.robot.supervisor_cmds if cmd["action"] == "stop_job"]
+    assert [cmd["job_id"] for cmd in stops] == [trial.trial_id + "-safe_controller", trial.trial_id]
+    assert all(cmd["estop"] is estop for cmd in stops)
+    # Prove every claim can be reacquired, including bag_io and motion_lease.
+    manager = lab.app.state.runner_manager
+    manager.claims.acquire("next", ["gpu_model_slot", "camera_rgb", "lidar_scan", "motion_lease", "bag_io"])
+    manager.claims.release("next")
+
+
+@pytest.mark.parametrize("recording", ["required", "optional"])
+async def test_manual_override_cancels_trial_without_supervision_fault(lab, recording):
+    lab.app.state.profile_registry.get_profile("vint_short_horizon").recording_policy = recording
+    trial = await running_trial(lab)
+    result = await lab.coord.manual_override("ctrl", lab.body["control_lease_id"])
+    await asyncio.sleep(.12)  # Let the pre-handover supervision interval elapse.
+    assert result.safety_state == lab.coord.state == "ARMED_MANUAL"
+    assert lab.coord.fault_reason is None
+    assert_trial_released(lab, trial)
+
+
+@pytest.mark.parametrize("transition, expected", [
+    ("disarm", "DISARMED"), ("estop", "ESTOP_LATCHED"),
+    ("link_loss", "DISARMED"), ("reconnect", "DISARMED"),
+    ("robot_disarm", "DISARMED"), ("robot_estop", "ESTOP_LATCHED"),
+    ("robot_fault", "FAULT_LOCKED"), ("goal", "DISARMED"),
+])
+async def test_safety_transition_stops_trial_and_releases_claims(lab, transition, expected):
+    trial = await running_trial(lab)
+    if transition.startswith("robot_"):
+        await lab.coord.on_robot_state(dict(state="ARMED_AUTONOMOUS",
+            active_trial_id=trial.trial_id, session_epoch=lab.coord.session_epoch,
+            generation_id=trial.generation_id, stamp_ms=1100))
+        await lab.coord.on_robot_state(dict(state=expected, session_epoch=lab.coord.session_epoch,
+            generation_id=trial.generation_id, stamp_ms=2000, fault_reason="robot fault"))
+    elif transition == "goal":
+        await lab.ros._runner_status_cb(dict(lab.robot.ids, state="REACHED_GOAL"))
+    elif transition == "estop":
+        await lab.coord.trigger_estop()
+    elif transition == "link_loss":
+        lab.ros.is_connected = False
+        await lab.coord.on_link_loss()
+        assert lab.robot.zero_velocity_calls == 1
+    elif transition == "reconnect":
+        await lab.coord.on_reconnect()
+    else:
+        await lab.coord.disarm()
+    assert lab.coord.state == expected
+    assert_trial_released(lab, trial, estop=expected == "ESTOP_LATCHED")
+
+
+@pytest.mark.parametrize("failure", ["failed", "exception", "value_error", "missing", "lost_after_admission"])
+async def test_required_recorder_start_failure_faults_and_releases(lab, failure):
+    manager = lab.app.state.runner_manager
+    events = []
+    lab.coord.broadcast = lambda event: collect_event(events, event)
+    original = lab.robot.reserve_and_start
+
+    async def failed_start(**kwargs):
+        if failure == "exception":
+            raise RuntimeError("Recorder startup failed")
+        if failure == "value_error":
+            raise ValueError("Invalid recorder startup response")
+        session = await original(**kwargs)
+        session.state = "FAILED"
+        return session
+
+    if failure == "missing":
+        manager.bag_manager = None
+    elif failure == "lost_after_admission":
+        audit = manager._audit_publishers
+
+        async def lose_bag_manager():
+            await audit()
+            manager.bag_manager = None
+
+        manager._audit_publishers = lose_bag_manager
+    else:
+        lab.robot.reserve_and_start = failed_start
+    response = await lab.client.post(PROFILE + "/launch", json=lab.body)
+    assert response.status_code == 409
+    assert lab.coord.state == "FAULT_LOCKED"
+    assert lab.coord.fault_reason == "Required bag recorder failed"
+    trial, = manager.trials.values()
+    assert trial.state == "FAILED_RECORDING" and trial.cleanup_complete
+    assert all(job["state"] == "STOPPED" for job in lab.robot.jobs.values())
+    assert any(e.get("type") == "trial.status" and e.get("runner_state") == "FAILED_RECORDING"
+               and e.get("trial_id") == trial.trial_id for e in events)
+    manager.claims.acquire("next", ["gpu_model_slot", "camera_rgb", "lidar_scan", "motion_lease", "bag_io"])
+
+
+async def collect_event(events, event):
+    events.append(event)
+
+
+async def test_owner_can_launch_without_optional_lease_proof(lab):
+    lab.body.pop("control_lease_id")
+    trial = await running_trial(lab)
+    await lab.app.state.runner_manager.stop(trial.trial_id)
+    assert_trial_released(lab, trial)
+
+
+async def test_observer_without_lease_proof_is_rejected(lab):
+    lab.body.pop("control_lease_id")
+    lab.body["client_id"] = "observer"
+    assert (await lab.client.post(PROFILE + "/launch", json=lab.body)).status_code == 409
+    assert not lab.robot.jobs
+
+
+async def test_required_recorder_fault_precedes_slow_browser_delivery(lab):
+    delivering, release = asyncio.Event(), asyncio.Event()
+
+    async def failed_start(**kwargs):
+        raise RuntimeError("Recorder unavailable")
+
+    async def slow_browser(event):
+        if event.get("type") == "trial.status":
+            delivering.set()
+            await release.wait()
+
+    lab.robot.reserve_and_start = failed_start
+    lab.coord.broadcast = slow_browser
+    task = asyncio.create_task(lab.client.post(PROFILE + "/launch", json=lab.body))
+    try:
+        await asyncio.wait_for(delivering.wait(), 2)
+        assert lab.coord.state == "FAULT_LOCKED"
+        assert lab.coord.fault_reason == "Required bag recorder failed"
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 2)
+
+
+async def test_disarm_cancelled_during_zero_still_cleans_trial(lab):
+    trial = await running_trial(lab)
+
+    async def cancelled_zero(*args):
+        raise asyncio.CancelledError
+
+    lab.coord._zero = cancelled_zero
+    with pytest.raises(asyncio.CancelledError):
+        await lab.coord.disarm()
+    assert lab.coord.state == "DISARMED"
+    assert_trial_released(lab, trial)

@@ -283,7 +283,7 @@ class WeightUploadResponse(BaseModel):
 class ProfileLaunchRequest(BaseModel, strict=True):
     client_id: str
     parameters: dict[str, str | int | float | bool]
-    # Same private controller proof as ArmManualRequest and ClearLatchRequest.
+    # Optional proof: omission still requires the active controller's client_id.
     control_lease_id: str | None = Field(default=None, repr=False)
     record_bag: bool = True
     bag_experiment_group: str = "default_exp"

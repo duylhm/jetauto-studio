@@ -230,6 +230,8 @@ class SafetyCoordinator:
             self.state = SafetyState.DISARMED
         self._invalidate()
         self._sync()
+        if self.runner_manager:
+            self.runner_manager.mark_stopping()
         try:
             await self._zero(*brake)
         except Exception:
@@ -241,8 +243,14 @@ class SafetyCoordinator:
                     await self._publish_disarm(ack, reason)
             except Exception:
                 pass  # Keep restart blocked pending authoritative reconciliation.
+            finally:
+                await self._stop_trials(reason)
         await self.notify()
         return self.snapshot(reason)
+
+    async def _stop_trials(self, reason, *, estop=False):
+        if self.runner_manager:
+            await self.runner_manager.stop_active(reason, estop=estop)
 
     async def on_reconnect(self, robot_state=None):
         if robot_state:
@@ -250,7 +258,15 @@ class SafetyCoordinator:
         return await self.disarm(reason='link_reconnect')
 
     async def on_link_loss(self):
-        await self.disarm(reason='rosbridge_disconnected')
+        async def ssh_brake():
+            if self.transport.is_connected:
+                try:
+                    await asyncio.wait_for(self.transport.ssh_zero_velocity('rosbridge_disconnected'), 3)
+                except Exception:
+                    pass
+
+        # The independent SSH brake must not wait for bag finalization.
+        await asyncio.gather(self.disarm(reason='rosbridge_disconnected'), ssh_brake())
 
     @property
     def robot_reported_state(self):
@@ -325,14 +341,23 @@ class SafetyCoordinator:
             self.state = remote
             self.active_trial_id = None
         # Remote armed snapshots never independently authorize local motion.
+        return remote == SafetyState.DISARMED or remote in LATCHES
 
     async def on_robot_state(self, data):
-        self._record_robot_state(data)
+        if self._record_robot_state(data):
+            await self._stop_trials('robot_' + data['state'].lower(),
+                                    estop=self.state == SafetyState.ESTOP_LATCHED)
         await self.notify()
 
     async def on_runner_status(self, data):
         if self.runner_manager:
             self.runner_manager.on_runner_status(data)
+            trial = self.runner_manager.trials.get(data.get('trial_id'))
+            if (trial and not trial.stopping and trial.state == 'RUNNING'
+                    and type(data.get('generation_id')) is int
+                    and data['generation_id'] == trial.generation_id
+                    and data.get('runner_state', data.get('state')) == 'REACHED_GOAL'):
+                await self.disarm(reason='reached_goal')
         if data.get('runner_state', data.get('state')) == 'FAULT':
             # The gate preserves its E-STOP reason if a runner fails while
             # latched. Retain this independent evidence for the clear guard.
@@ -445,6 +470,8 @@ class SafetyCoordinator:
         self.state = SafetyState.ESTOP_LATCHED
         self._invalidate()
         self._sync()
+        if self.runner_manager:
+            self.runner_manager.mark_stopping()
         self._estops_pending += 1
         try:
             # Bypass the command/ack lock even if a CLEAR_LATCH is waiting.
@@ -461,6 +488,7 @@ class SafetyCoordinator:
                 except Exception:
                     pass
             # Start process teardown independently of browser delivery.
+            await self._stop_trials(reason, estop=True)
             if self.transport.is_connected:
                 await asyncio.gather(
                     self.transport.run_supervisor_cmd({'action': 'stop_all', 'estop': True}),
@@ -513,6 +541,8 @@ class SafetyCoordinator:
         self.state, self.fault_reason = SafetyState.FAULT_LOCKED, reason
         self._invalidate()
         self._sync()
+        if self.runner_manager:
+            self.runner_manager.mark_stopping()
         try:
             await self.rosbridge.publish_safety_cmd('FAULT', reason=reason)
         except Exception:
@@ -521,6 +551,7 @@ class SafetyCoordinator:
                     await asyncio.wait_for(self.transport.ssh_zero_velocity(reason=reason), 3)
                 except Exception:
                     pass
+        await self._stop_trials(reason)
         await self.notify()
 
     @property
@@ -592,6 +623,9 @@ class SafetyCoordinator:
                 self._issuing_arm(epoch)
 
             async def cancel_trial():
+                if self.runner_manager and trial in self.runner_manager.trials:
+                    await self._stop_trials('manual_override')
+                    return
                 result = await self.transport.run_supervisor_cmd(
                     {'action': 'stop_job', 'job_id': trial, 'estop': False})
                 job = result.get('job') or {}
@@ -601,6 +635,8 @@ class SafetyCoordinator:
 
             try:
                 check_handover()
+                if self.runner_manager:
+                    self.runner_manager.mark_stopping()
                 # The gate atomically revokes autonomy and zeros the wheels.
                 # No local teleop is authorized while cancellation is pending.
                 async with asyncio.timeout(3), asyncio.TaskGroup() as group:

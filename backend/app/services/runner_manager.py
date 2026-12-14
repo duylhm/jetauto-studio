@@ -91,7 +91,7 @@ class RunnerManager:
 
     def _check_launch(self, profile, body, trial=None, revision=None):
         coord = self.coordinator
-        coord.require_control_lease(body.client_id, body.control_lease_id)
+        self._require_controller(body)
         if (coord.state != SafetyState.DISARMED or (trial is None and not coord.disarm_confirmed)
                 or not self.transport.is_connected or not self.rosbridge.is_connected
                 or (revision is not None and revision != coord._safety_revision)
@@ -100,9 +100,15 @@ class RunnerManager:
         if profile.execution_target != "robot":
             raise HTTPException(409, "Unsupported execution target")
         if profile.recording_policy == "required" and (
-                not body.record_bag or self.bag_manager is None or not profile.bag_preset):
+                not body.record_bag or not profile.bag_preset):
             raise HTTPException(409, "Required bag recorder unavailable")
         self._check_sensors(profile)
+
+    def _require_controller(self, body):
+        if body.control_lease_id is None:
+            self.coordinator._require_owner(body.client_id)
+        else:
+            self.coordinator.require_control_lease(body.client_id, body.control_lease_id)
 
     async def _audit_publishers(self):
         publishers = await self.rosbridge.query_cmd_vel_publishers()
@@ -130,16 +136,25 @@ class RunnerManager:
         revision = self.coordinator._safety_revision
         try:
             if body.record_bag and profile.recording_policy != "none":
-                if self.bag_manager is None:
-                    raise HTTPException(409, "Bag recorder unavailable")
-                session = await self.bag_manager.reserve_and_start(
-                    preset_id=profile.bag_preset, experiment_group=body.bag_experiment_group,
-                    prefix=body.bag_prefix, tag=body.bag_tag,
-                    pc_dest_dir=body.pc_dest_dir or str(self.coordinator.settings.default_pc_bag_dir),
-                    auto_delete_robot_copy=body.auto_delete_robot_copy)
-                trial.bag_session_id = session.session_id
-                if session.state != "RECORDING":
-                    raise HTTPException(409, "Bag recording did not start")
+                try:
+                    async with trial.process_lock:
+                        self._check_launch(profile, body, trial, revision)
+                        if self.bag_manager is None:
+                            raise HTTPException(409, "Bag recorder unavailable")
+                        session = await self.bag_manager.reserve_and_start(
+                            preset_id=profile.bag_preset, experiment_group=body.bag_experiment_group,
+                            prefix=body.bag_prefix, tag=body.bag_tag,
+                            pc_dest_dir=body.pc_dest_dir or str(self.coordinator.settings.default_pc_bag_dir),
+                            auto_delete_robot_copy=body.auto_delete_robot_copy)
+                        trial.bag_session_id = session.session_id
+                        if session.state != "RECORDING":
+                            raise HTTPException(409, "Bag recording did not start")
+                except Exception as exc:
+                    if trial.required_recording and not trial.stopping:
+                        await self._recording_failed(trial)
+                        raise HTTPException(409, "Required bag recorder failed") from exc
+                    raise
+            self._check_launch(profile, body, trial, revision)
             # Monitoring starts before model loading: required recording must
             # survive inference/context initialization as well as active motion.
             trial.monitor = asyncio.create_task(self._monitor(trial))
@@ -169,7 +184,7 @@ class RunnerManager:
             self._check_launch(profile, body, trial, revision)
             await self.coordinator.arm_autonomous(trial_id, trial.generation_id,
                 lambda: self._check_launch(profile, body, trial, revision))
-            self.coordinator.require_control_lease(body.client_id, body.control_lease_id)
+            self._require_controller(body)
             if (trial.stopping or trial.state != "LOADING"
                     or self.coordinator.state != SafetyState.ARMED_AUTONOMOUS
                     or self.coordinator.active_trial_id != trial_id):
@@ -179,7 +194,7 @@ class RunnerManager:
                 generation_id=trial.generation_id, safety_state=self.coordinator.state,
                 bag_session_id=trial.bag_session_id, started_at=trial.started_at)
         except (Exception, asyncio.CancelledError):
-            if trial.state != "FAILED_RECORDING":
+            if trial.state not in ("FAILED_RECORDING", "STOPPED"):
                 trial.state = "FAILED"
             await self._cleanup(trial)
             raise
@@ -210,17 +225,30 @@ class RunnerManager:
 
     async def _check_jobs(self, trial):
         result = await self.transport.run_supervisor_cmd({"action": "reconcile_jobs"})
+        if trial.stopping:
+            return
         if result.get("ok") is not True or not isinstance(result.get("jobs"), dict):
             raise RuntimeError("Supervisor audit unavailable")
         jobs = result["jobs"]
         if trial.required_recording and trial.bag_session_id and (
                 jobs.get(trial.bag_session_id, {}).get("state") != "RUNNING"):
-            trial.state = "FAILED_RECORDING"
-            trial.ready.set()
-            await self.coordinator.trigger_fault("Required bag recorder failed")
+            await self._recording_failed(trial)
             raise HTTPException(409, "Required bag recorder failed")
         if any(jobs.get(job_id, {}).get("state") != "RUNNING" for job_id in trial.started_jobs):
             raise RuntimeError("Trial process exited")
+
+    async def _recording_failed(self, trial):
+        trial.state = "FAILED_RECORDING"
+        trial.ready.set()
+        try:
+            # Braking and teardown must precede potentially slow browser I/O.
+            await self.coordinator.trigger_fault("Required bag recorder failed")
+        finally:
+            await self.coordinator.broadcast(dict(type="trial.status", trial_id=trial.trial_id,
+                profile_id=trial.profile_id, generation_id=trial.generation_id,
+                runner_state=trial.state, close_hits=0, confirm_frames=2,
+                message="Required bag recorder failed",
+                stamp_ms=int(datetime.now(timezone.utc).timestamp()*1000)))
 
     async def _monitor(self, trial):
         try:
@@ -246,7 +274,21 @@ class RunnerManager:
                     # error for inspection instead of leaking a task exception.
                     trial.cleanup_error = str(exc.detail)
 
-    async def _cleanup(self, trial, *, disarm=True, reason="trial_stop"):
+    def mark_stopping(self):
+        # Invalidate supervision before a safety command can stop remote jobs.
+        for trial in self.trials.values():
+            if not trial.cleanup_complete:
+                trial.stopping = True
+                trial.ready.set()
+
+    async def stop_active(self, reason, *, estop=False):
+        self.mark_stopping()
+        for trial in list(self.trials.values()):
+            # Coordinator callbacks during our own DISARM/FAULT are reentrant.
+            if not trial.cleanup_complete and not trial.cleanup_lock.locked():
+                await self._cleanup(trial, disarm=False, reason=reason, estop=estop)
+
+    async def _cleanup(self, trial, *, disarm=True, reason="trial_stop", estop=False):
         async with trial.cleanup_lock:
             if trial.cleanup_complete:
                 return
@@ -262,7 +304,8 @@ class RunnerManager:
                 for spec, job_id in sorted(trial.jobs, key=lambda item: item[0].stop_order):
                     try:
                         result = await self.transport.run_supervisor_cmd(
-                            dict(action="stop_job", job_id=job_id, estop=False))
+                            dict(action="stop_job", job_id=job_id,
+                                 estop=estop and spec.role != "recorder"))
                         job = result.get("job", {})
                         if (result.get("ok") is not True or job.get("state") not in ("STOPPED", "EXITED")
                                 or job.get("timed_out")):
@@ -281,6 +324,8 @@ class RunnerManager:
                 raise HTTPException(409, "Trial cleanup unconfirmed; resources retained")
             self.claims.release(trial.trial_id)
             trial.cleanup_complete = True
+            if trial.state not in ("FAILED", "FAILED_RECORDING"):
+                trial.state = "STOPPED"
 
     async def stop(self, trial_id: str, reason="operator_stop"):
         trial = self.trials.get(trial_id)
