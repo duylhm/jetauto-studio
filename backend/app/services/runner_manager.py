@@ -317,15 +317,6 @@ class RunnerManager:
                         result = await self.transport.run_supervisor_cmd(
                             dict(action="stop_job", job_id=job_id,
                                  estop=estop and spec.role != "recorder"))
-                        unknown = "Unknown job_id: " + job_id
-                        if (job_id not in trial.started_jobs and isinstance(result, dict)
-                                and result.get("ok") is False and not result.get("job")
-                                and result.get("error_code") == "UNKNOWN_JOB_ID"
-                                and result.get("job_never_recorded") is True
-                                and result.get("error") in (unknown, repr(unknown))):
-                            # start_job persists a STARTING record before Popen, so
-                            # UNKNOWN_JOB_ID proves Popen was never reached.
-                            continue
                         job = result.get("job", {})
                         if (result.get("ok") is not True or job.get("state") not in ("STOPPED", "EXITED")
                                 or job.get("timed_out")):
