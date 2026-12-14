@@ -239,7 +239,13 @@ def _default_signal_pgid(pgid, sig_name, proc=None):
         return
 
     try:
-        os.kill(int(pgid), signal.SIGTERM)
+        if sig_name == "SIGINT" and hasattr(signal, "CTRL_BREAK_EVENT"):
+            try:
+                os.kill(int(pgid), signal.CTRL_BREAK_EVENT)
+            except OSError:
+                os.kill(int(pgid), signal.SIGTERM)
+        else:
+            os.kill(int(pgid), signal.SIGTERM)
     except OSError:
         return
 
@@ -352,6 +358,96 @@ def _pump_stream_to_rotating_log(stream, log_path, max_bytes, backup_count):
         writer.close()
 
 
+def _monitor_signal_handler(signum, frame):
+    # type: (int, Any) -> None
+    # The OS delivers group signals directly to the child. Stay alive to reap it.
+    pass
+
+
+def _exec_monitor(exit_json_path, boot_id, log_path, max_bytes, backup_count, child_argv):
+    # type: (str, str, str, int, int, List[str]) -> int
+    monitor_signals = [signal.SIGINT]
+    if os.name == "posix":
+        monitor_signals.append(signal.SIGTERM)
+    elif hasattr(signal, "SIGBREAK"):
+        monitor_signals.append(signal.SIGBREAK)
+    for sig in monitor_signals:
+        # Python handlers reset to SIG_DFL at exec; SIG_IGN would survive exec.
+        signal.signal(sig, _monitor_signal_handler)
+    try:
+        child = subprocess.Popen(
+            child_argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            close_fds=True,
+        )
+    except OSError as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
+        sys.stdout.flush()
+        sys.stdout.close()
+        return 1
+
+    monitor_ticks = read_live_proc_start_ticks(os.getpid())
+    if monitor_ticks is None:
+        monitor_ticks = 1
+    sys.stdout.write(json.dumps({
+        "ok": True, "child_pid": int(child.pid), "monitor_ticks": int(monitor_ticks),
+    }) + "\n")
+    sys.stdout.flush()
+    # Release the one-line handshake pipe before draining the worker's logs.
+    with open(os.devnull, "wb") as devnull:
+        os.dup2(devnull.fileno(), 1)
+    sys.stdout.close()
+
+    _pump_stream_to_rotating_log(child.stdout, log_path, max_bytes, backup_count)
+    rc = int(child.wait())
+    result = {
+        "boot_id": boot_id, "pid": os.getpid(), "proc_start_ticks": int(monitor_ticks),
+        "child_pid": int(child.pid), "exit_code": rc, "finished_at": time.time(),
+    }
+    with open(exit_json_path + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(result, fh, sort_keys=True)
+    os.replace(exit_json_path + ".tmp", exit_json_path)
+    return 0
+
+
+def _spawn_with_detached_exit_monitor(
+    argv_list, resolved_cwd, merged_env, exit_json_path, boot_id,
+    log_path, log_max_bytes, log_backups,
+):
+    # type: (List[str], str, Dict[str, str], str, str, str, int, int) -> Tuple[Any, int]
+    options = {}  # type: Dict[str, Any]
+    if os.name == "posix":
+        options["start_new_session"] = True
+    else:
+        options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    proc = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "--exec-monitor", exit_json_path,
+         boot_id, log_path, str(log_max_bytes), str(log_backups), "--"] + argv_list,
+        cwd=resolved_cwd,
+        env=merged_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        **options
+    )
+    try:
+        handshake = json.loads(proc.stdout.readline().decode("utf-8"))
+        if not handshake.get("ok"):
+            raise OSError(handshake.get("error") or "Monitor failed to spawn child")
+        ticks = int(handshake["monitor_ticks"])
+    except Exception:
+        proc.wait(timeout=5)
+        raise
+    finally:
+        proc.stdout.close()
+    # Retain Popen for reaping, but never treat the monitor's rc as the child's rc.
+    proc._is_exit_monitor = True
+    return (proc, ticks)
+
+
 def _validate_job_id(job_id):
     # type: (str) -> str
     cleaned = str(job_id or "").strip()
@@ -428,12 +524,41 @@ class JobSupervisorCore(object):
         with open(path, "r", encoding="utf-8") as fh:
             return json.load(fh)
 
+    def _read_persisted_exit_code(self, record):
+        # type: (Dict[str, Any]) -> Optional[int]
+        path = os.path.join(self._jobs_dir, "{}.exit.json".format(
+            _validate_job_id(record["job_id"])))
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                return None
+            if (data.get("boot_id") != record.get("boot_id")
+                    or int(data.get("pid", -1)) != int(record.get("pid", -1))
+                    or int(data.get("proc_start_ticks", -1))
+                    != int(record.get("proc_start_ticks", -1))):
+                return None
+            rc = data.get("exit_code")
+            return rc if type(rc) is int else None
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def _populate_exit_code(self, record):
+        # type: (Dict[str, Any]) -> None
+        if record.get("exit_code") is None:
+            record["exit_code"] = self._read_persisted_exit_code(record)
+        if record.get("exit_code") is None and "SIGKILL" in record.get("signals_sent", []):
+            record["exit_code"] = -9
+
     def _get_verified_proc(self, record):
         # type: (Dict[str, Any]) -> Optional[subprocess.Popen]
         entry = self._live_procs.get(record["job_id"])
         if entry is None:
             return None
         proc, boot_id, start_ticks = entry
+        if getattr(proc, "_is_exit_monitor", False):
+            proc.poll()
+            return None
         if (
             proc.pid == record.get("pid")
             and boot_id == record.get("boot_id")
@@ -454,6 +579,10 @@ class JobSupervisorCore(object):
         current_boot = str(self._boot_id_fn())
         if record.get("boot_id") != current_boot:
             return ("STALE_BOOT", None)
+
+        persisted_rc = self._read_persisted_exit_code(record)
+        if persisted_rc is not None:
+            return ("DEAD", persisted_rc)
 
         proc = self._get_verified_proc(record)
         if proc is not None and proc.poll() is not None:
@@ -559,29 +688,24 @@ class JobSupervisorCore(object):
                 self._live_procs.pop(clean_id, None)
                 self._finish_log_thread(clean_id, timeout_sec=0.2)
 
-            if detached_log_pump and os.name == "posix":
-                proc = _spawn_with_posix_detached_log_pump(
+            monitor_ticks = None  # type: Optional[int]
+            exit_json_path = os.path.join(self._jobs_dir, "{}.exit.json".format(clean_id))
+            for old_path in (exit_json_path, exit_json_path + ".tmp"):
+                try:
+                    os.remove(old_path)
+                except FileNotFoundError:
+                    pass
+            if detached_log_pump:
+                proc, monitor_ticks = _spawn_with_detached_exit_monitor(
                     argv_list=argv_list,
                     resolved_cwd=resolved_cwd,
                     merged_env=merged_env,
+                    exit_json_path=exit_json_path,
+                    boot_id=boot_id,
                     log_path=log_path,
                     log_max_bytes=self._log_max_bytes,
                     log_backups=self._log_backups,
                 )
-            elif detached_log_pump:
-                log_fh = open(log_path, "ab")
-                try:
-                    proc = subprocess.Popen(
-                        argv_list,
-                        cwd=resolved_cwd,
-                        env=merged_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=log_fh,
-                        stderr=log_fh,
-                        start_new_session=True,
-                    )
-                finally:
-                    log_fh.close()
             else:
                 proc = subprocess.Popen(
                     argv_list,
@@ -602,7 +726,7 @@ class JobSupervisorCore(object):
             else:
                 pgid = pid
 
-            ticks = self._proc_start_ticks_fn(pid)
+            ticks = monitor_ticks if monitor_ticks is not None else self._proc_start_ticks_fn(pid)
             if ticks is None:
                 ticks = 1
 
@@ -728,6 +852,10 @@ class JobSupervisorCore(object):
         with self._lock:
             record = self._load_record(job_id)
             if record.get("state") in TERMINAL_JOB_STATES:
+                if record.get("state") != "STALE" and record.get("exit_code") is None:
+                    self._populate_exit_code(record)
+                    if record.get("exit_code") is not None:
+                        self._persist_record(record)
                 return dict(record)
 
             identity_state, dead_rc = self._check_identity(record)
@@ -742,6 +870,7 @@ class JobSupervisorCore(object):
             if identity_state == "DEAD":
                 record["state"] = "EXITED"
                 record["exit_code"] = dead_rc
+                self._populate_exit_code(record)
                 self._live_procs.pop(record["job_id"], None)
                 self._finish_log_thread(record["job_id"])
                 self._persist_record(record)
@@ -771,6 +900,7 @@ class JobSupervisorCore(object):
                         except Exception:
                             pass
                         record["exit_code"] = proc.returncode
+                    self._populate_exit_code(record)
                     record["state"] = "STOPPED"
                     record["timed_out"] = False
                     self._live_procs.pop(record["job_id"], None)
@@ -798,6 +928,7 @@ class JobSupervisorCore(object):
                 except Exception:
                     pass
                 record["exit_code"] = proc.returncode
+            self._populate_exit_code(record)
             record["state"] = "STOPPED"
             record["timed_out"] = False
             self._live_procs.pop(record["job_id"], None)
@@ -813,7 +944,7 @@ class JobSupervisorCore(object):
                 return results
 
             for fname in sorted(os.listdir(self._jobs_dir)):
-                if not fname.endswith(".json"):
+                if not fname.endswith(".json") or fname.endswith(".exit.json"):
                     continue
                 fpath = os.path.join(self._jobs_dir, fname)
                 try:
@@ -827,6 +958,10 @@ class JobSupervisorCore(object):
                     continue
 
                 if record.get("state") in TERMINAL_JOB_STATES:
+                    if record.get("state") != "STALE" and record.get("exit_code") is None:
+                        self._populate_exit_code(record)
+                        if record.get("exit_code") is not None:
+                            self._persist_record(record)
                     results[job_id] = dict(record)
                     continue
 
@@ -839,6 +974,7 @@ class JobSupervisorCore(object):
                 elif identity_state == "DEAD":
                     record["state"] = "EXITED"
                     record["exit_code"] = dead_rc
+                    self._populate_exit_code(record)
                     self._live_procs.pop(job_id, None)
                     self._finish_log_thread(job_id, timeout_sec=0.5)
                     self._persist_record(record)
@@ -923,6 +1059,11 @@ def handle_cli_request(payload):
 
 def main():
     # type: () -> int
+    if len(sys.argv) >= 9 and sys.argv[1] == "--exec-monitor" and sys.argv[7] == "--":
+        return _exec_monitor(
+            sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), int(sys.argv[6]),
+            sys.argv[8:],
+        )
     if len(sys.argv) == 5 and sys.argv[1] == "--log-pump":
         _pump_stream_to_rotating_log(
             sys.stdin.buffer,
