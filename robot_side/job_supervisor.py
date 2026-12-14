@@ -8,6 +8,7 @@ isolates rosbag recorders under SIGINT_ONLY (never SIGKILL even on E-STOP), and 
 
 import inspect
 import json
+import math
 import os
 import shutil
 import signal
@@ -424,10 +425,46 @@ def _exec_monitor(exit_json_path, boot_id, log_path, max_bytes, backup_count, ch
     sys.stdout.close()
 
     try:
+        auto_stop_mib = float(os.environ.get("JETAUTO_MONITOR_AUTO_STOP_MIB", "0") or 0)
+        if not math.isfinite(auto_stop_mib):
+            raise ValueError("non-finite disk threshold")
+    except (ValueError, OverflowError):
+        auto_stop_mib = float(RECORDER_AUTO_STOP_MB)
+    try:
+        poll_sec = float(os.environ.get("JETAUTO_MONITOR_DISK_POLL_SEC", "2.0"))
+        if not math.isfinite(poll_sec) or poll_sec <= 0:
+            raise ValueError("invalid disk poll interval")
+    except (ValueError, OverflowError):
+        poll_sec = 2.0
+    disk_poll_stop = threading.Event()
+    if auto_stop_mib > 0:
+        def watch_recorder_disk():
+            # This monitor and the recorder share a dedicated process group.
+            # Interrupt once only; never escalate while rosbag finalizes its index.
+            target = os.path.dirname(os.path.abspath(exit_json_path))
+            while not disk_poll_stop.wait(poll_sec) and child.poll() is None:
+                try:
+                    free_mib = default_disk_free_mib(target)
+                except OSError:
+                    free_mib = -1.0
+                if not math.isfinite(free_mib) or free_mib < auto_stop_mib:
+                    try:
+                        if os.name == "posix":
+                            os.killpg(os.getpgrp(), signal.SIGINT)
+                        else:
+                            os.kill(os.getpid(), signal.CTRL_BREAK_EVENT)
+                    except OSError:
+                        pass
+                    return
+        disk_thread = threading.Thread(target=watch_recorder_disk, daemon=True)
+        disk_thread.start()
+
+    try:
         _pump_stream_to_rotating_log(child.stdout, log_path, max_bytes, backup_count)
     except Exception:
         pass
     rc = int(child.wait())
+    disk_poll_stop.set()
     result = {
         "boot_id": boot_id, "pid": os.getpid(), "proc_start_ticks": int(monitor_ticks),
         "child_pid": int(child.pid), "exit_code": rc, "finished_at": time.time(),
@@ -536,6 +573,7 @@ class JobSupervisorCore(object):
         self._sigint_only_timeout_sec = float(sigint_only_timeout_sec)
         self._int_grace_sec = float(int_grace_sec)
         self._term_grace_sec = float(term_grace_sec)
+        self._recorder_auto_stop_mib = RECORDER_AUTO_STOP_MB
 
         self._lock = threading.RLock()
         self._live_procs = {}  # type: Dict[str, Tuple[subprocess.Popen, str, int]]
@@ -676,8 +714,9 @@ class JobSupervisorCore(object):
         env,
         stop_policy,
         detached_log_pump=False,
+        path_checks=None,
     ):
-        # type: (str, str, List[str], str, Dict[str, str], str, bool) -> Dict[str, Any]
+        # type: (str, str, List[str], str, Dict[str, str], str, bool, Optional[Sequence[Dict[str, Any]]]) -> Dict[str, Any]
         clean_id = _validate_job_id(job_id)
         role_clean = str(role or "").strip()
         if not role_clean:
@@ -693,11 +732,28 @@ class JobSupervisorCore(object):
         if not argv or not isinstance(argv, (list, tuple)):
             raise ValueError("argv must be a non-empty list of strings")
 
+        for chk in (path_checks or []):
+            root = str(chk.get("root") or "")
+            candidate = str(chk.get("path") or "")
+            is_dir = bool(chk.get("directory", False))
+            real_root = os.path.realpath(root)
+            real_path = os.path.realpath(candidate)
+            try:
+                contained = os.path.commonpath([real_root, real_path]) == real_root
+            except ValueError:
+                contained = False
+            if not contained or (not is_dir and real_path == real_root):
+                raise ValueError("Resolved robot path escapes declared root: {!r} -> {!r} (root {!r})".format(
+                    candidate, real_path, real_root))
+
         argv_list = [str(item) for item in argv]
         resolved_cwd = os.path.abspath(str(cwd)) if cwd else os.getcwd()
         merged_env = os.environ.copy()
         for k, v in (env or {}).items():
             merged_env[str(k)] = str(v)
+        if detached_log_pump and role_clean == "recorder":
+            merged_env["JETAUTO_MONITOR_AUTO_STOP_MIB"] = str(self._recorder_auto_stop_mib)
+            merged_env.setdefault("JETAUTO_MONITOR_DISK_POLL_SEC", "2.0")
 
         log_path = os.path.join(self._logs_dir, "{}.log".format(clean_id))
         boot_id = str(self._boot_id_fn())
@@ -1101,6 +1157,7 @@ def handle_cli_request(payload):
             env=dict(payload.get("env") or {}),
             stop_policy=str(payload["stop_policy"]),
             detached_log_pump=True,
+            path_checks=payload.get("path_checks"),
         )
         return {"ok": True, "job": job}
 
