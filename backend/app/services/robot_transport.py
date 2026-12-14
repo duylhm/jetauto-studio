@@ -79,9 +79,12 @@ class AsyncSSHTransport:
     async def run_supervisor_cmd(self, payload: dict) -> dict:
         if not self.is_connected:
             raise ConnectionError('SSH disconnected')
-        result = await self._conn.run('/usr/bin/python3 /home/jetauto/jetauto_studio_agent/job_supervisor.py', input=json.dumps(payload), check=True)
-        response = json.loads(result.stdout)
-        if not response.get('ok'):
+        result = await self._conn.run('/usr/bin/python3 /home/jetauto/jetauto_studio_agent/job_supervisor.py', input=json.dumps(payload), check=False)
+        try:
+            response = json.loads(result.stdout or '')
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError('Supervisor command failed') from exc
+        if not isinstance(response, dict) or not isinstance(response.get('ok'), bool):
             raise RuntimeError('Supervisor command failed')
         return response
 

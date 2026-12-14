@@ -438,9 +438,19 @@ async def test_pre_spawn_path_rejection_releases_claims_and_allows_relaunch(lab,
         if payload["action"] == "start_job" and payload["role"] == rejected_role:
             assert payload.get("path_checks")
             rejected_id = payload["job_id"]
-            return {"ok": False, "error": "Resolved robot path escapes declared root"}
+            return {
+                "ok": False,
+                "error": "Resolved robot path escapes declared root",
+                "error_code": "PRE_SPAWN_REJECTED",
+                "spawned": False,
+            }
         if payload["action"] == "stop_job" and payload["job_id"] not in lab.robot.jobs:
-            return {"ok": False, "error": "'Unknown job_id: {}'".format(payload["job_id"])}
+            return {
+                "ok": False,
+                "error": "'Unknown job_id: {}'".format(payload["job_id"]),
+                "error_code": "UNKNOWN_JOB_ID",
+                "job_never_recorded": True,
+            }
         result = await run(payload)
         if payload["action"] == "start_job" and payload["role"] == "model":
             await lab.ros._runner_status_cb(dict(lab.robot.ids, state="READY"))
@@ -474,7 +484,12 @@ async def test_uncertain_start_releases_claims_only_after_confirmed_unknown_job(
             raise start_failure("Start reply lost")
         if payload["action"] == "stop_job":
             if stop_unknown:
-                return {"ok": False, "error": "'Unknown job_id: {}'".format(payload["job_id"])}
+                return {
+                    "ok": False,
+                    "error": "'Unknown job_id: {}'".format(payload["job_id"]),
+                    "error_code": "UNKNOWN_JOB_ID",
+                    "job_never_recorded": True,
+                }
             raise ConnectionError("Stop unavailable")
         return await run(payload)
 
@@ -744,3 +759,90 @@ async def test_estop_stop_all_and_broadcast_do_not_wait_for_trial_cleanup(lab):
         release.set()
         response = await asyncio.wait_for(task, 2)
     assert response.status_code == 200
+
+
+async def test_production_asyncssh_transport_with_real_supervisor_cli_distinguishes_pre_spawn_from_post_spawn(
+    lab, tmp_path
+):
+    import json
+    import subprocess
+    import sys
+    from app.services.robot_transport import AsyncSSHTransport
+
+    supervisor_py = ROOT / "robot_side" / "job_supervisor.py"
+    state_dir = tmp_path / "sup_state"
+    allowed_root = tmp_path / "goals"
+    allowed_root.mkdir()
+    outside = tmp_path / "secret.png"
+    outside.write_bytes(b"secret")
+
+    class LocalSupervisorSSHConn:
+        async def run(self, command, input=None, check=False):
+            req = json.loads(input or "{}")
+            req["state_dir"] = str(state_dir)
+            if req.get("action") == "start_job" and req.get("path_checks"):
+                # Map Linux path_check onto real local filesystem escape target
+                req["path_checks"] = [
+                    {"root": str(allowed_root), "path": str(outside), "directory": False}
+                ]
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, str(supervisor_py)],
+                input=json.dumps(req),
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            if check and proc.returncode != 0:
+                raise RuntimeError(f"SSH check=True failed (rc={proc.returncode})")
+            return SimpleNamespace(stdout=proc.stdout, stderr=proc.stderr, exit_status=proc.returncode)
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    async def connect_local(**_kw):
+        return LocalSupervisorSSHConn()
+
+    ssh_transport = AsyncSSHTransport(connect_fn=connect_local)
+    await ssh_transport.connect(host="127.0.0.1", username="jetauto")
+
+    orig_run = lab.robot.run_supervisor_cmd
+
+    async def route_model_through_real_ssh_supervisor(payload):
+        if payload.get("action") == "start_job" and payload.get("role") == "model":
+            return await ssh_transport.run_supervisor_cmd(payload)
+        return await orig_run(payload)
+
+    lab.robot.run_supervisor_cmd = route_model_through_real_ssh_supervisor
+    lab.body["parameters"] = {"goal": "escape.png"}
+
+    # 1. Real job_supervisor.py exits 1 with PRE_SPAWN_REJECTED (spawned=False) -> AsyncSSHTransport
+    # parses structured JSON -> RunnerManager releases all 5 claims!
+    resp = await lab.client.post(PROFILE + "/launch", json=lab.body)
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == "Process did not start"
+    mgr = lab.app.state.runner_manager
+    mgr.claims.acquire("probe", ["gpu_model_slot", "camera_rgb", "lidar_scan", "motion_lease", "bag_io"])
+    mgr.claims.release("probe")
+
+    # 2. By contrast, a non-PRE_SPAWN_REJECTED ok:False response (e.g. post-spawn persistence error)
+    # MUST retain all 5 claims fail-closed!
+    await lab.coord.on_robot_state(dict(state="DISARMED", session_epoch=0, generation_id=0))
+
+    async def post_spawn_persist_error(payload):
+        if payload["action"] == "start_job" and payload.get("role") == "model":
+            return {"ok": False, "error": "post-spawn persist error", "error_code": "SUPERVISOR_ERROR"}
+        if payload["action"] == "stop_job" and not payload["job_id"].startswith("bag-"):
+            return {"ok": True, "job": {"job_id": payload["job_id"], "state": "STARTING"}}
+        return await orig_run(payload)
+
+    lab.robot.run_supervisor_cmd = post_spawn_persist_error
+    resp2 = await lab.client.post(PROFILE + "/launch", json=lab.body)
+    assert resp2.status_code == 409
+    for resource in ["gpu_model_slot", "camera_rgb", "lidar_scan", "motion_lease", "bag_io"]:
+        with pytest.raises(ResourceBusyError):
+            mgr.claims.acquire("blocked", [resource])
+

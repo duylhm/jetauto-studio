@@ -177,9 +177,11 @@ class RunnerManager:
                     if path_checks:
                         payload["path_checks"] = path_checks
                     result = await self.transport.run_supervisor_cmd(payload)
-                    if isinstance(result, dict) and result.get("ok") is False and not result.get("job"):
-                        # A structured pre-spawn rejection proves no job was
-                        # persisted. Exceptions still leave the start uncertain.
+                    if (isinstance(result, dict) and result.get("ok") is False
+                            and result.get("error_code") == "PRE_SPAWN_REJECTED"
+                            and result.get("spawned") is False and not result.get("job")):
+                        # Only an explicit PRE_SPAWN_REJECTED marker proves start_job
+                        # failed before Popen. Generic errors retain claims fail-closed.
                         trial.jobs.remove((spec, job_id))
                         raise HTTPException(409, "Process did not start")
                     if result.get("ok") is not True or result.get("job", {}).get("state") != "RUNNING":
@@ -318,9 +320,11 @@ class RunnerManager:
                         unknown = "Unknown job_id: " + job_id
                         if (job_id not in trial.started_jobs and isinstance(result, dict)
                                 and result.get("ok") is False and not result.get("job")
+                                and result.get("error_code") == "UNKNOWN_JOB_ID"
+                                and result.get("job_never_recorded") is True
                                 and result.get("error") in (unknown, repr(unknown))):
-                            # Supervisor KeyError strings include quotes. Only
-                            # an unconfirmed start can be proven never-started.
+                            # start_job persists a STARTING record before Popen, so
+                            # UNKNOWN_JOB_ID proves Popen was never reached.
                             continue
                         job = result.get("job", {})
                         if (result.get("ok") is not True or job.get("state") not in ("STOPPED", "EXITED")
