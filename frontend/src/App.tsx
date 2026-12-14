@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Activity, Boxes, Cable, ChartNoAxesCombined, Database, Joystick, Plug, Terminal } from "lucide-react";
+import { Boxes, Cable, ChartNoAxesCombined, Database, Joystick, Plug } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { cameraHealth, TopSafetyBar } from "./components/TopSafetyBar";
+import { TopSafetyBar } from "./components/TopSafetyBar";
+import { ConsoleViewer } from "./components/ConsoleViewer";
 import { getPanelExtension } from "./extensions/registry";
 import { driveKeys } from "./lib/teleopController";
 import { ControlPage } from "./pages/ControlPage";
+import { ModelsPage } from "./pages/ModelsPage";
+import { BagsPage } from "./pages/BagsPage";
+import { EvalPage } from "./pages/EvalPage";
 import { studioClient, useStudioStore, type StudioTab } from "./stores/studioStore";
 import { isLatched } from "./types/contracts";
 
@@ -168,59 +172,6 @@ function Navigation() {
   </nav>;
 }
 
-function Workspace({ tab }: { tab: Exclude<StudioTab, "control"> }) {
-  const cameraOnline = useStudioStore(({ robotHealth: h, effectiveCameraAgeSec }) =>
-    h?.connected && cameraHealth(h.camera_hz, effectiveCameraAgeSec, h.camera_status) !== "fault");
-  const { health, connected, trial, bag, job } = useStudioStore(useShallow(s => ({
-    health: s.robotHealth, connected: s.wsConnected, trial: s.activeTrial,
-    bag: s.bagSessions[0], job: s.evalJobs[0],
-  })));
-  const panels = {
-    models: { title: "Active trial", icon: Boxes, message: trial?.profile_id ?? "No active trial",
-      detail: trial?.message ?? "Model runner status will appear here." },
-    bags: { title: "Bag activity", icon: Database, message: bag?.filename ?? "No bag activity",
-      detail: bag?.state ?? "Recording and sync updates will appear here." },
-    eval: { title: "Evaluation jobs", icon: ChartNoAxesCombined, message: job?.job_id ?? "No evaluation updates",
-      detail: job?.message ?? "Job status will appear here." },
-  };
-  const { title, icon: Icon, message, detail } = panels[tab];
-  return <div className="workspace-grid">
-    <section>
-      <h2><Icon size={17} />{title}</h2>
-      <div className="monitor">
-        <Icon size={38} strokeWidth={1.4} />
-        <h3>{message}</h3><p>{detail}</p>
-      </div>
-    </section>
-    <section>
-      <h2><Activity size={17} />Connection status</h2>
-      <dl>
-        <LinkStatus label="Studio WebSocket" online={connected} />
-        <LinkStatus label="Robot SSH" online={health?.ssh_connected} />
-        <LinkStatus label="ROS bridge" online={health?.rosbridge_connected} />
-        <LinkStatus label="Camera stream" online={cameraOnline} />
-      </dl>
-    </section>
-  </div>;
-}
-
-function LinkStatus({ label, online }: { label: string; online?: boolean }) {
-  return <div className="link-status">
-    <dt>{label}</dt><dd><span className="lamp" data-online={Boolean(online)} />{online ? "Online" : "Offline"}</dd>
-  </div>;
-}
-
-function Console() {
-  const logs = useStudioStore(s => s.consoleLogs);
-  return <section className="console">
-    <h2><Terminal size={17} />Console</h2>
-    <div role="log" className="font-mono">
-      {logs.length === 0 ? <p>Waiting for job output…</p>
-        : logs.map((entry, i) => <p key={i}>[{entry.job_id}] {entry.line}</p>)}
-    </div>
-  </section>;
-}
-
 export default function App({ extensionId }: { extensionId?: string }) {
   const active = useStudioStore(s => s.activeTab);
   const error = useStudioStore(s => s.lastError);
@@ -245,10 +196,10 @@ export default function App({ extensionId }: { extensionId?: string }) {
     <Navigation />
     <main>
       <div id="workspace" role="tabpanel" aria-labelledby={"tab-" + active}>
-        {active === "control" ? <ControlPage /> : <Workspace tab={active} />}
+        {active === "control" ? <ControlPage /> : active === "models" ? <ModelsPage /> : active === "bags" ? <BagsPage /> : <EvalPage />}
         {Panel && <Panel />}
       </div>
-      <Console />
+      <ConsoleViewer />
     </main>
   </>;
 }
