@@ -5,12 +5,23 @@ import { BagsPage } from "../src/pages/BagsPage";
 import { ConsoleViewer } from "../src/components/ConsoleViewer";
 import { studioClient, useStudioStore } from "../src/stores/studioStore";
 import { bag, health, profile } from "./task10Fixtures";
+import type { BagSessionListResponse, BagSessionRecord, ServerFrame } from "../src/types/contracts";
+
+class BagSocket {
+  static current: BagSocket;
+  onmessage?: (event: MessageEvent<string>) => void;
+  constructor() { BagSocket.current = this; }
+  close() {}
+  receive(frame: ServerFrame) {
+    this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(frame) }));
+  }
+}
 
 beforeEach(() => {
   useStudioStore.setState({ isController: true, controlLeaseId: "private-lease", safetyState: "DISARMED", wsConnected: true,
     robotHealth: health, activeTrial: null, consoleLogs: [], bagSessions: [], bagPresets: [] });
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); studioClient.disconnect(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 function models() {
   vi.spyOn(studioClient, "listProfiles").mockResolvedValue({ profiles: [profile] });
   vi.spyOn(studioClient, "getProfile").mockResolvedValue(profile);
@@ -80,6 +91,70 @@ it("renders live bag states, verification receipts and observer recording locks"
   expect(screen.getByText("VERIFIED")).toBeTruthy(); expect(screen.getByText("21 messages")).toBeTruthy();
   expect(screen.getByText("Remote SHA-256: abc")).toBeTruthy(); expect(screen.getByText("Local SHA-256: abc")).toBeTruthy();
   expect(screen.queryByText("Stop & Sync")).toBeNull(); expect(screen.getByText("Start Recording")).toHaveProperty("disabled", true);
+});
+it("replaces cached recording with the recovery snapshot and preserved robot-copy guidance", async () => {
+  useStudioStore.setState({ bagSessions: [bag] });
+  vi.spyOn(studioClient, "listBagSessions").mockResolvedValue({
+    sessions: [{ ...bag, state: "RECOVERY_NEEDED", error_message: "Index corrupt", remote_deleted: false }], presets: [],
+  });
+  render(<BagsPage />);
+  expect(screen.getByText("Stop & Sync")).toBeTruthy();
+  expect(await screen.findByText("RECOVERY_NEEDED", { selector: ".state-pill" })).toBeTruthy();
+  expect(screen.queryByText("RECORDING")).toBeNull();
+  expect(screen.queryByText("Stop & Sync")).toBeNull();
+  expect(screen.getByRole("alert")).toHaveProperty("textContent", expect.stringMatching(/NOT deleted.*preserved intact.*Index corrupt/));
+  expect(useStudioStore.getState().bagSessions).toHaveLength(1);
+  expect(useStudioStore.getState().bagSessions[0].session_id).toBe("bag-1");
+});
+it.each(["VERIFIED", "CLEANUP_DONE"] as const)("preserves live %s received while an older transferring snapshot is in flight", async state => {
+  vi.stubGlobal("WebSocket", BagSocket);
+  studioClient.connect();
+  useStudioStore.setState({ bagSessions: [bag] });
+  let resolveSnapshot!: (snapshot: BagSessionListResponse) => void;
+  vi.spyOn(studioClient, "listBagSessions").mockReturnValue(new Promise(resolve => { resolveSnapshot = resolve; }));
+  render(<BagsPage />);
+  act(() => BagSocket.current.receive({ type: "bag.state", session: {
+    ...bag, state, remote_sha256: "abc", local_sha256: "abc", message_count: 21,
+  } }));
+  expect(screen.getByText(state)).toBeTruthy();
+  await act(async () => resolveSnapshot({ sessions: [{ ...bag, state: "TRANSFERRING" }], presets: [] }));
+  expect(screen.getByText(state)).toBeTruthy();
+  expect(screen.getByText("21 messages")).toBeTruthy();
+  expect(screen.queryByText("TRANSFERRING")).toBeNull();
+  expect(screen.queryByText("Stop & Sync")).toBeNull();
+});
+it.each<{
+  scenario: string; live: Partial<BagSessionRecord>; snapshot: Partial<BagSessionRecord>; expected: "Live bag" | "Snapshot bag";
+}>([
+  { scenario: "same-state live metadata wins without timestamps", live: { state: "VERIFIED" }, snapshot: { state: "VERIFIED" }, expected: "Live bag" },
+  { scenario: "same-state live metadata wins with equal timestamps", live: { state: "VERIFIED", updated_at: "2026-12-14T10:01:00Z" }, snapshot: { state: "VERIFIED", updated_at: "2026-12-14T10:01:00Z" }, expected: "Live bag" },
+  { scenario: "a later REST lifecycle stage beats an earlier live event", live: { state: "TRANSFERRING" }, snapshot: { state: "VERIFIED" }, expected: "Snapshot bag" },
+  { scenario: "a newer REST timestamp beats a delayed live event", live: { state: "RECOVERY_NEEDED", updated_at: "2026-12-14T10:00:00Z" }, snapshot: { state: "VERIFIED", updated_at: "2026-12-14T10:01:00Z" }, expected: "Snapshot bag" },
+  { scenario: "a newer live timestamp preserves the recovery outcome", live: { state: "RECOVERY_NEEDED", updated_at: "2026-12-14T10:01:00Z" }, snapshot: { state: "VERIFIED", updated_at: "2026-12-14T10:00:00Z" }, expected: "Live bag" },
+  { scenario: "invalid timestamps fall back to lifecycle progress", live: { state: "VERIFIED", updated_at: "invalid" }, snapshot: { state: "TRANSFERRING", updated_at: "2026-12-14T10:01:00Z" }, expected: "Live bag" },
+])("reconciles in-flight snapshots: $scenario", async ({ live, snapshot, expected }) => {
+  vi.stubGlobal("WebSocket", BagSocket);
+  studioClient.connect();
+  let resolveSnapshot!: (snapshot: BagSessionListResponse) => void;
+  vi.spyOn(studioClient, "listBagSessions").mockReturnValue(new Promise(resolve => { resolveSnapshot = resolve; }));
+  render(<BagsPage />);
+  act(() => BagSocket.current.receive({ type: "bag.state", session: { ...bag, ...live, filename: "Live bag" } }));
+  await act(async () => resolveSnapshot({ sessions: [{ ...bag, ...snapshot, filename: "Snapshot bag" }], presets: [] }));
+  expect(screen.getByText(expected, { selector: "td strong" })).toBeTruthy();
+  expect(screen.queryByText(expected === "Live bag" ? "Snapshot bag" : "Live bag", { selector: "td strong" })).toBeNull();
+});
+it("refreshes a pre-request WS record despite an unrelated in-flight bag event", async () => {
+  vi.stubGlobal("WebSocket", BagSocket);
+  studioClient.connect();
+  act(() => BagSocket.current.receive({ type: "bag.state", session: { ...bag, state: "VERIFIED", filename: "Cached bag" } }));
+  let resolveSnapshot!: (snapshot: BagSessionListResponse) => void;
+  vi.spyOn(studioClient, "listBagSessions").mockReturnValue(new Promise(resolve => { resolveSnapshot = resolve; }));
+  render(<BagsPage />);
+  act(() => BagSocket.current.receive({ type: "bag.state", session: { ...bag, session_id: "bag-2", filename: "Second bag" } }));
+  await act(async () => resolveSnapshot({ sessions: [{ ...bag, state: "VERIFIED", filename: "Refreshed bag" }], presets: [] }));
+  expect(screen.getByText("Refreshed bag")).toBeTruthy();
+  expect(screen.queryByText("Cached bag")).toBeNull();
+  expect(screen.getByText("Second bag")).toBeTruthy();
 });
 it("filters ring-buffer console output by role and stream and clears logs", () => {
   useStudioStore.setState({ consoleLogs: [

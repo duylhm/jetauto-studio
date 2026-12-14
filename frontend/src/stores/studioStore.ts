@@ -36,6 +36,28 @@ interface StudioStore extends StudioSession {
 const MAX_LOG_LINES = 500;
 const noHealth = { robotHealth: null, healthReceivedMonoMs: null, effectiveCameraAgeSec: NaN };
 
+const bagProgress: Partial<Record<C.BagSessionState, number>> = {
+  RESERVED: 0, RECORDING: 1, FINALIZING: 2, FINALIZED: 3, TRANSFERRING: 4, VERIFIED: 5, CLEANUP_DONE: 6,
+};
+
+function reconcileBagSession(current: C.BagSessionRecord, incoming: C.BagSessionRecord, preferIncoming: boolean) {
+  const currentTime = Date.parse(current.updated_at ?? "");
+  const incomingTime = Date.parse(incoming.updated_at ?? "");
+  if (Number.isFinite(currentTime) && Number.isFinite(incomingTime) && currentTime !== incomingTime) {
+    return incomingTime > currentTime ? incoming : current;
+  }
+  // Missing/equal timestamps: prevent lifecycle regression. Failure branches can
+  // follow an unfinished transfer, but are not ordered against verified outcomes.
+  const currentProgress = bagProgress[current.state];
+  const incomingProgress = bagProgress[incoming.state];
+  if (currentProgress !== undefined && incomingProgress !== undefined && currentProgress !== incomingProgress) {
+    return incomingProgress > currentProgress ? incoming : current;
+  }
+  if (currentProgress !== undefined && currentProgress < 5 && incomingProgress === undefined) return incoming;
+  if (incomingProgress !== undefined && incomingProgress < 5 && currentProgress === undefined) return current;
+  return preferIncoming ? incoming : current;
+}
+
 // send() only means queued. Fall back on close or missing latch confirmation.
 function waitForEstop(client: StudioClient): Promise<boolean> {
   return new Promise(resolve => {
@@ -158,8 +180,13 @@ function frameUpdate(state: StudioStore, event: C.ServerFrame): Partial<StudioSt
       return { latestRadar: event };
     case "trial.status":
       return {};
-    case "bag.state":
-      return { bagSessions: [event.session, ...state.bagSessions.filter(s => s.session_id !== event.session.session_id)] };
+    case "bag.state": {
+      const current = state.bagSessions.find(s => s.session_id === event.session.session_id);
+      return { bagSessions: [
+        current ? reconcileBagSession(current, event.session, true) : event.session,
+        ...state.bagSessions.filter(s => s.session_id !== event.session.session_id),
+      ] };
+    }
     case "eval.status":
       return { evalJobs: [event, ...state.evalJobs.filter(job => job.job_id !== event.job_id)] };
     case "console.log":
@@ -172,6 +199,7 @@ function frameUpdate(state: StudioStore, event: C.ServerFrame): Partial<StudioSt
 }
 
 export function createStudioStore(client: StudioClient) {
+  const bagWsRevisions = new Map<string, number>();
   const store = create<StudioStore>((set, get) => {
     function controller() {
       const { isController, controlLeaseId, clientId } = get();
@@ -229,14 +257,28 @@ export function createStudioStore(client: StudioClient) {
         await client.restartRosService();
       },
       async refreshBags() {
+        const requestRevisions = new Map(bagWsRevisions);
         const { sessions, presets } = await client.listBagSessions();
-        set({ bagSessions: sessions, bagPresets: presets });
+        set(state => {
+          const reconciled = new Map(state.bagSessions.map(session => [session.session_id, session]));
+          for (const snapshot of sessions) {
+            const id = snapshot.session_id;
+            const current = reconciled.get(id);
+            const receivedDuringRequest = bagWsRevisions.get(id) !== requestRevisions.get(id);
+            reconciled.set(id, current ? reconcileBagSession(current, snapshot, !receivedDuringRequest) : snapshot);
+          }
+          return { bagSessions: [...reconciled.values()], bagPresets: presets };
+        });
       },
     };
   });
 
   const trackTrial = createTrialTracker();
   client.subscribe((session, event, stoppedTrialId) => {
+    if (event?.type === "bag.state") {
+      const id = event.session.session_id;
+      bagWsRevisions.set(id, (bagWsRevisions.get(id) ?? 0) + 1);
+    }
     store.setState(state => ({
       ...session,
       activeTrial: trackTrial(state, session, event, stoppedTrialId),

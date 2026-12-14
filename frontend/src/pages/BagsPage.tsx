@@ -11,11 +11,9 @@ export function BagsPage() {
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
-    void studioClient.listBagSessions().then(({ presets: list, sessions: loaded }) => {
+    void useStudioStore.getState().refreshBags().then(() => {
       if (!live) return;
-      // Keep WS updates received while the snapshot request was in flight.
-      useStudioStore.setState(state => ({ bagPresets: list,
-        bagSessions: [...state.bagSessions, ...loaded.filter(s => !state.bagSessions.some(current => current.session_id === s.session_id))] }));
+      const list = useStudioStore.getState().bagPresets;
       setDraft(d => ({ ...d, preset_id: d.preset_id || list[0]?.id || "" }));
     }).catch((e: unknown) => { if (live) setError(e instanceof Error ? e.message : "Unable to load bags"); });
     return () => { live = false; };
