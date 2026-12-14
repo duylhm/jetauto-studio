@@ -190,6 +190,46 @@ dd, [role=log] { font: 13px/1.6 var(--font-mono); color: var(--color-muted); }
 .drive-pad button:first-child { grid-column: 2; }
 .drive-pad button:nth-child(2) { grid-column: 1; }
 .restart-ros { margin-top: 8px; }
+.page-stack { display: grid; gap: 20px; }
+.lab-workspace { align-items: start; }
+.lab-form { padding: 18px; display: grid; gap: 16px; }
+.lab-form .form-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 16px; flex: none; border: var(--border); border-radius: 5px; padding: 16px; }
+.form-fields legend { color: var(--color-accent); padding-inline: 6px; font-size: 13px; }
+.parameter { display: grid; align-content: start; gap: 6px; }
+.parameter button { justify-self: start; }
+.check { display: flex; align-items: center; gap: 9px; }
+input[type=checkbox] { width: 19px; min-height: 19px; height: 19px; accent-color: var(--color-accent); }
+small, .empty-state { color: var(--color-muted); }
+.validation, [data-stream=stderr] { color: var(--color-danger); }
+.warning { color: var(--color-caution); }
+.toolbar { display: flex; gap: 14px; flex-wrap: wrap; align-items: end; padding: 12px 18px; }
+.toolbar label { min-width: 130px; }
+.lab-form .toolbar { padding: 0; }
+.trial-banner { padding: 16px 18px; background: #143439; border-block: var(--border); }
+.trial-banner p { margin-block: 8px; }
+.recovery-banner { border: 2px solid var(--color-danger); border-radius: 6px; padding: 18px; display: block; }
+.badge, .state-pill { display: inline-block; border: 1px solid #4e7880; border-radius: 4px; padding: 4px 8px; font: 12px/1.5 var(--font-mono); color: #b8f6ef; overflow-wrap: anywhere; }
+.state-pill[data-state=RECOVERY_NEEDED], .state-pill[data-state=FAILED] { color: var(--color-danger); border-color: currentColor; }
+.state-pill[data-state=RECORDING] { color: var(--color-caution); border-color: currentColor; }
+.table-scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
+th, td { padding: 14px 18px; border-bottom: var(--border); vertical-align: top; max-width: 360px; overflow-wrap: anywhere; }
+th { color: var(--color-muted); font-weight: 500; }
+td p { margin-block: 6px; }
+.empty-state { padding: 18px; }
+.metric-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.metric h2 { min-height: 70px; }
+.metric > strong { display: block; margin: 18px; color: var(--color-accent); font: 600 24px var(--font-mono); }
+.metric > p { margin: 18px; color: var(--color-muted); }
+.manifest code { display: block; color: var(--color-muted); }
+.manifest, .receipt { overflow-wrap: anywhere; }
+.manifest pre { overflow-x: auto; }
+.artifact-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 16px; padding: 18px; }
+.artifact img, .goal-preview { display: block; max-width: 100%; max-height: 480px; object-fit: contain; background: #071019; margin-top: 10px; }
+.goal-preview { max-height: 150px; }
+.job-link { justify-self: start; white-space: normal; overflow-wrap: anywhere; }
+.eval-forms { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 900px) { .metric-grid, .eval-forms { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 1090px) {
   .live-control { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .teleop { grid-column: 1 / -1; }

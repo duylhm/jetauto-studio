@@ -327,6 +327,7 @@ export interface WeightUploadResponse {
 
 export interface ProfileLaunchRequest {
   client_id: string;
+  control_lease_id?: string | null;
   parameters: Record<string, string | number | boolean>;
   record_bag?: boolean;
   bag_experiment_group?: string;
@@ -432,7 +433,7 @@ export interface EvalCompareMetrics {
   path_length_vint_m?: number;
   spl_ref: number;
   spl_euclid: number;
-  min_clearance_m: number;
+  min_clearance_m: number | null;
 }
 
 export interface RunManifest {
