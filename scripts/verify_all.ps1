@@ -1,7 +1,5 @@
 [CmdletBinding()]
-param(
-    [switch]$LiveCodexStrict
-)
+param()
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
@@ -26,7 +24,7 @@ Push-Location $repoRoot
 try {
     $env:PYTHONPATH = "$repoRoot;$repoRoot\backend"
 
-    Invoke-Gate -Title "Gate 1/6: Orchestrator Scaffold, Scope Guard & Codex Config" -Action {
+    Invoke-Gate -Title "Gate 1/6: Orchestrator Scaffold, Scope Guard & Mandatory Codex --strict-config" -Action {
         & $venvPython -m pytest tests/orchestrator/test_codex_scaffold.py -q
         if ($LASTEXITCODE -ne 0) { throw "Orchestrator scaffold tests failed (exit $LASTEXITCODE)." }
 
@@ -57,15 +55,13 @@ try {
             throw "Codex doctor did not confirm '[ok] config loaded'."
         }
 
-        if ($LiveCodexStrict) {
-            $tmpOut = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-strict-" + [Guid]::NewGuid().ToString("N") + ".txt")
-            try {
-                "Reply with the exact single word OK." | & $codex exec --strict-config --trust --ephemeral -C $repoRoot -s read-only -m gpt-6.1-sol -c 'model_reasoning_effort="low"' -o $tmpOut -
-                if ($LASTEXITCODE -ne 0) { throw "codex exec --strict-config failed (exit $LASTEXITCODE)." }
-            }
-            finally {
-                Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
-            }
+        $tmpOut = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-strict-" + [Guid]::NewGuid().ToString("N") + ".txt")
+        try {
+            "Reply with the exact single word OK." | & $codex exec --strict-config --trust --ephemeral -C $repoRoot -s read-only -c 'approval_policy="never"' -m gpt-6.1-sol -c 'model_reasoning_effort="low"' -o $tmpOut -
+            if ($LASTEXITCODE -ne 0) { throw "codex exec --strict-config failed (exit $LASTEXITCODE)." }
+        }
+        finally {
+            Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
         }
     }
 
@@ -84,13 +80,43 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cross-stack integration contract tests failed (exit $LASTEXITCODE)." }
     }
 
-    Invoke-Gate -Title "Gate 5/6: Frontend Strict TypeScript & Zero-any Audit" -Action {
-        $anyHits = Select-String -Path (Get-ChildItem -Path "frontend\src" -Recurse -Include *.ts,*.tsx) `
-            -Pattern '(:\s*any\b|\bas\s+any\b|<any>)'
-        if ($null -ne $anyHits) {
-            $formatted = ($anyHits | ForEach-Object { "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }) -join "`n"
-            throw "Forbidden TypeScript 'any' detected in frontend/src:`n$formatted"
-        }
+    Invoke-Gate -Title "Gate 5/6: Frontend TypeScript Compiler AST Zero-any Audit & tsc --noEmit" -Action {
+        $astScript = @'
+const fs = require("fs");
+const path = require("path");
+const ts = require(path.resolve("frontend/node_modules/typescript"));
+
+function collectFiles(dir, acc = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) collectFiles(full, acc);
+    else if (/\.(ts|tsx)$/.test(entry.name)) acc.push(full);
+  }
+  return acc;
+}
+
+const hits = [];
+for (const file of collectFiles(path.resolve("frontend/src"))) {
+  const text = fs.readFileSync(file, "utf8");
+  const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
+  function visit(node) {
+    if (node.kind === ts.SyntaxKind.AnyKeyword) {
+      const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+      hits.push(`${file}:${pos.line + 1}:${pos.character + 1}`);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+}
+
+if (hits.length > 0) {
+  console.error("Forbidden TypeScript 'any' AST node(s) detected:\n" + hits.join("\n"));
+  process.exit(1);
+}
+'@
+        node -e $astScript
+        if ($LASTEXITCODE -ne 0) { throw "TypeScript AST zero-any audit failed (exit $LASTEXITCODE)." }
 
         pnpm --dir "$repoRoot\frontend" exec tsc --noEmit
         if ($LASTEXITCODE -ne 0) { throw "Frontend tsc --noEmit failed (exit $LASTEXITCODE)." }
