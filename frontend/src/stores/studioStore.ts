@@ -26,6 +26,7 @@ interface StudioStore extends StudioSession {
   armManual: () => Promise<void>;
   disarm: () => Promise<void>;
   stopProfileTrial: C.StudioRestApi["stopProfileTrial"];
+  refreshRobotStatus: () => Promise<void>;
   connectRobot: (request: C.RobotConnectRequest) => Promise<void>;
   disconnectRobot: () => Promise<void>;
   restartRos: () => Promise<void>;
@@ -208,6 +209,10 @@ export function createStudioStore(client: StudioClient) {
         await client.disarmSafety({ client_id: get().clientId });
       },
       stopProfileTrial: (trialId, body) => client.stopProfileTrial(trialId, body),
+      async refreshRobotStatus() {
+        const robotStatus = await client.getRobotStatus();
+        if (get().wsConnected) set({ robotStatus });
+      },
       async connectRobot(request) {
         controller();
         const robotStatus = await client.connectRobot(request);

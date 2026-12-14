@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { isEditable } from "../lib/teleopController";
 import { Camera, CircleStop, Cpu, HardDrive, Shield, Wifi, WifiOff } from "lucide-react";
 import {
   CAMERA_MAX_AGE_SEC, CAMERA_MIN_HZ, CAMERA_WARN_HZ, isLatched,
@@ -20,13 +21,6 @@ export interface TopSafetyBarProps {
   connected?: boolean;
   wifiSsid?: string | null;
   faultReason?: string | null;
-}
-
-function isEditable(target: EventTarget | null) {
-  return target instanceof Element && (
-    (target instanceof HTMLElement && target.isContentEditable) ||
-    Boolean(target.closest("input, textarea, select, [contenteditable]"))
-  );
 }
 
 export function cameraHealth(hz: number, age: number, status: TopSafetyBarProps["cameraStatus"]): TopicHealthStatus["status"] {

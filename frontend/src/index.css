@@ -149,6 +149,58 @@ dl { padding-inline: 18px; }
 .link-status + .link-status { border-top: var(--border); }
 dd, [role=log] { font: 13px/1.6 var(--font-mono); color: var(--color-muted); }
 .console { margin-top: 20px; }
+.live-control {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(335px, 1fr) minmax(230px, .58fr);
+  gap: 16px;
+}
+.instrument-header, .instrument-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 15px;
+}
+.instrument-header { border-bottom: var(--border); }
+.instrument-header h2, .instrument-footer .link-status { padding: 0; border: 0; }
+.instrument-footer { min-height: 48px; border-top: var(--border); }
+.camera-preview, .radar-display { flex: 1; display: grid; place-items: center; min-height: 310px; }
+.camera-preview { padding: 0; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.camera-preview img { min-height: 0; max-height: 60vh; background: #071019; }
+.radar-display { background: #07151e; color: var(--color-muted); }
+.radar-display canvas { width: min(100%, 54vh); aspect-ratio: 1; }
+.radar-modes { display: flex; gap: 4px; }
+.radar-modes button { font-size: 13px; padding-inline: 9px; }
+.radar-modes button[aria-pressed=true], .drive-pad button[aria-pressed=true] {
+  color: var(--color-accent); border-color: currentColor; background: #164046;
+}
+.teleop, .drive-controls { display: flex; flex-direction: column; }
+.drive-controls { flex: 1; padding: 16px; gap: 10px; }
+.drive-pad {
+  display: grid;
+  grid-template-columns: repeat(3, 52px);
+  align-content: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 1;
+  padding-block: 6px;
+}
+.drive-pad button { height: 52px; font: 600 20px var(--font-mono); touch-action: none; user-select: none; }
+.drive-pad button:first-child { grid-column: 2; }
+.drive-pad button:nth-child(2) { grid-column: 1; }
+.restart-ros { margin-top: 8px; }
+@media (max-width: 1090px) {
+  .live-control { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .teleop { grid-column: 1 / -1; }
+  .drive-controls { display: grid; grid-template-columns: 1fr 1fr; align-items: center; }
+  .drive-pad { grid-row: 1 / 4; }
+  .drive-controls p { grid-column: 1; }
+}
+@media (max-width: 740px) {
+  .live-control { grid-template-columns: minmax(0, 1fr); }
+  .drive-controls { display: flex; align-items: stretch; }
+}
 [role=log] { padding: 14px 18px; height: 140px; overflow: auto; background: #0c131c; overflow-wrap: anywhere; }
 @media (max-width: 900px) {
   .workspace-grid { grid-template-columns: minmax(0, 1fr); }

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Activity, Boxes, Cable, ChartNoAxesCombined, Database, Joystick, Plug, Terminal, VideoOff } from "lucide-react";
+import { Activity, Boxes, Cable, ChartNoAxesCombined, Database, Joystick, Plug, Terminal } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { cameraHealth, TopSafetyBar } from "./components/TopSafetyBar";
 import { getPanelExtension } from "./extensions/registry";
+import { driveKeys } from "./lib/teleopController";
+import { ControlPage } from "./pages/ControlPage";
 import { studioClient, useStudioStore, type StudioTab } from "./stores/studioStore";
 import { isLatched } from "./types/contracts";
 
@@ -37,7 +39,7 @@ function SafetyHeader() {
     let focused = true;
     function focus() { focused = true; }
     function press({ code }: KeyboardEvent) {
-      if (["KeyW", "KeyA", "KeyS", "KeyD"].includes(code)) heldKeys.current.add(code);
+      if (driveKeys.some(key => key === code)) heldKeys.current.add(code);
     }
     function release({ code }: KeyboardEvent) {
       if (!focused || document.hidden) return;
@@ -91,6 +93,7 @@ function SafetyHeader() {
 }
 
 function ConnectionBar() {
+  const onControlPage = useStudioStore(s => s.activeTab === "control");
   const { connected, isController, wsConnected, owner, armed } = useStudioStore(useShallow(s => ({
     connected: s.robotHealth?.ssh_connected ?? s.robotStatus?.ssh_connected ?? false,
     isController: s.isController, wsConnected: s.wsConnected, owner: s.leaseOwnerClientId,
@@ -138,10 +141,10 @@ function ConnectionBar() {
     <button type="submit" className="primary" disabled={!isController || busy || (!connected && armed)}>
       <Plug size={16} />{busy ? "Working…" : connected ? "Disconnect" : "Connect"}
     </button>
-    <button type="button" disabled={!wsConnected || (!isController && Boolean(owner))}
+    {!onControlPage && <button type="button" disabled={!wsConnected || (!isController && Boolean(owner))}
       onClick={() => isController ? studioClient.releaseLease() : studioClient.claimLease()}>
       {isController ? "Release control" : "Claim control"}
-    </button>
+    </button>}
   </form>;
 }
 
@@ -165,7 +168,7 @@ function Navigation() {
   </nav>;
 }
 
-function Workspace({ tab }: { tab: StudioTab }) {
+function Workspace({ tab }: { tab: Exclude<StudioTab, "control"> }) {
   const cameraOnline = useStudioStore(({ robotHealth: h, effectiveCameraAgeSec }) =>
     h?.connected && cameraHealth(h.camera_hz, effectiveCameraAgeSec, h.camera_status) !== "fault");
   const { health, connected, trial, bag, job } = useStudioStore(useShallow(s => ({
@@ -173,8 +176,6 @@ function Workspace({ tab }: { tab: StudioTab }) {
     bag: s.bagSessions[0], job: s.evalJobs[0],
   })));
   const panels = {
-    control: { title: "Camera feed", icon: VideoOff, message: "No video signal",
-      detail: health?.connected ? "Camera preview unavailable." : "Connect to the robot to check camera health." },
     models: { title: "Active trial", icon: Boxes, message: trial?.profile_id ?? "No active trial",
       detail: trial?.message ?? "Model runner status will appear here." },
     bags: { title: "Bag activity", icon: Database, message: bag?.filename ?? "No bag activity",
@@ -244,7 +245,7 @@ export default function App({ extensionId }: { extensionId?: string }) {
     <Navigation />
     <main>
       <div id="workspace" role="tabpanel" aria-labelledby={"tab-" + active}>
-        <Workspace tab={active} />
+        {active === "control" ? <ControlPage /> : <Workspace tab={active} />}
         {Panel && <Panel />}
       </div>
       <Console />
