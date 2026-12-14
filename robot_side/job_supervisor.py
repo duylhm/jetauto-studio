@@ -392,7 +392,10 @@ def _exec_monitor(exit_json_path, boot_id, log_path, max_bytes, backup_count, ch
     if monitor_ticks is None:
         monitor_ticks = 1
     sys.stdout.write(json.dumps({
-        "ok": True, "child_pid": int(child.pid), "monitor_ticks": int(monitor_ticks),
+        "ok": True,
+        "monitor_pid": int(os.getpid()),
+        "child_pid": int(child.pid),
+        "monitor_ticks": int(monitor_ticks),
     }) + "\n")
     sys.stdout.flush()
     # Release the one-line handshake pipe before draining the worker's logs.
@@ -416,7 +419,7 @@ def _spawn_with_detached_exit_monitor(
     argv_list, resolved_cwd, merged_env, exit_json_path, boot_id,
     log_path, log_max_bytes, log_backups,
 ):
-    # type: (List[str], str, Dict[str, str], str, str, str, int, int) -> Tuple[Any, int]
+    # type: (List[str], str, Dict[str, str], str, str, str, int, int) -> Tuple[Any, int, int]
     options = {}  # type: Dict[str, Any]
     if os.name == "posix":
         options["start_new_session"] = True
@@ -438,6 +441,7 @@ def _spawn_with_detached_exit_monitor(
         if not handshake.get("ok"):
             raise OSError(handshake.get("error") or "Monitor failed to spawn child")
         ticks = int(handshake["monitor_ticks"])
+        mon_pid = int(handshake.get("monitor_pid", proc.pid))
     except Exception:
         proc.wait(timeout=5)
         raise
@@ -445,7 +449,7 @@ def _spawn_with_detached_exit_monitor(
         proc.stdout.close()
     # Retain Popen for reaping, but never treat the monitor's rc as the child's rc.
     proc._is_exit_monitor = True
-    return (proc, ticks)
+    return (proc, mon_pid, ticks)
 
 
 def _validate_job_id(job_id):
@@ -688,6 +692,7 @@ class JobSupervisorCore(object):
                 self._live_procs.pop(clean_id, None)
                 self._finish_log_thread(clean_id, timeout_sec=0.2)
 
+            monitor_pid = None  # type: Optional[int]
             monitor_ticks = None  # type: Optional[int]
             exit_json_path = os.path.join(self._jobs_dir, "{}.exit.json".format(clean_id))
             for old_path in (exit_json_path, exit_json_path + ".tmp"):
@@ -696,7 +701,7 @@ class JobSupervisorCore(object):
                 except FileNotFoundError:
                     pass
             if detached_log_pump:
-                proc, monitor_ticks = _spawn_with_detached_exit_monitor(
+                proc, monitor_pid, monitor_ticks = _spawn_with_detached_exit_monitor(
                     argv_list=argv_list,
                     resolved_cwd=resolved_cwd,
                     merged_env=merged_env,
@@ -717,14 +722,14 @@ class JobSupervisorCore(object):
                     start_new_session=True,
                 )
 
-            pid = int(proc.pid)
+            pid = int(monitor_pid) if monitor_pid is not None else int(proc.pid)
             if hasattr(os, "getpgid"):
                 try:
                     pgid = int(os.getpgid(pid))
                 except OSError:
                     pgid = pid
             else:
-                pgid = pid
+                pgid = int(proc.pid)
 
             ticks = monitor_ticks if monitor_ticks is not None else self._proc_start_ticks_fn(pid)
             if ticks is None:
