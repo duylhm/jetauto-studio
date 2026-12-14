@@ -6,6 +6,7 @@ persists (boot_id, pid, pgid, proc_start_ticks) identity under state_dir/jobs/<j
 isolates rosbag recorders under SIGINT_ONLY (never SIGKILL even on E-STOP), and rotates logs.
 """
 
+from contextlib import contextmanager
 import inspect
 import json
 import math
@@ -16,7 +17,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, BinaryIO, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 try:
     from robot_side.safety_constants import (
@@ -583,8 +584,81 @@ class JobSupervisorCore(object):
         self._recorder_auto_stop_mib = RECORDER_AUTO_STOP_MB
 
         self._lock = threading.RLock()
+        self._held_file_locks = {}  # type: Dict[str, int]
         self._live_procs = {}  # type: Dict[str, Tuple[subprocess.Popen, str, int]]
         self._log_threads = {}  # type: Dict[str, threading.Thread]
+
+    @contextmanager
+    def _job_file_lock(self, job_id):
+        # type: (str) -> Iterator[None]
+        clean_id = _validate_job_id(job_id)
+        with self._lock:
+            depth = int(self._held_file_locks.get(clean_id, 0))
+            if depth > 0:
+                self._held_file_locks[clean_id] = depth + 1
+                reentered = True
+            else:
+                reentered = False
+        if reentered:
+            try:
+                yield
+            finally:
+                with self._lock:
+                    new_depth = int(self._held_file_locks.get(clean_id, 1)) - 1
+                    if new_depth <= 0:
+                        self._held_file_locks.pop(clean_id, None)
+                    else:
+                        self._held_file_locks[clean_id] = new_depth
+            return
+
+        lock_path = os.path.join(self._jobs_dir, "{}.lock".format(clean_id))
+        fh = open(lock_path, "a+b")
+        locked = False
+        try:
+            if os.fstat(fh.fileno()).st_size == 0:
+                fh.write(b"\0")
+                fh.flush()
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                deadline = time.monotonic() + 30.0
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.02)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                locked = True
+            with self._lock:
+                self._held_file_locks[clean_id] = 1
+            try:
+                yield
+            finally:
+                with self._lock:
+                    new_depth = int(self._held_file_locks.get(clean_id, 1)) - 1
+                    if new_depth <= 0:
+                        self._held_file_locks.pop(clean_id, None)
+                    else:
+                        self._held_file_locks[clean_id] = new_depth
+        finally:
+            try:
+                if locked:
+                    fh.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
 
     def _job_json_path(self, job_id):
         # type: (str) -> str
@@ -768,10 +842,14 @@ class JobSupervisorCore(object):
         log_path = os.path.join(self._logs_dir, "{}.log".format(clean_id))
         boot_id = str(self._boot_id_fn())
 
-        with self._lock:
+        with self._lock, self._job_file_lock(clean_id):
             existing_json_path = self._job_json_path(clean_id)
             if os.path.isfile(existing_json_path):
                 existing_rec = self._load_record(clean_id)
+                if existing_rec.get("cancelled_before_start"):
+                    raise PreSpawnRejectionError(
+                        "Job {!r} was cancelled before spawn".format(clean_id)
+                    )
                 if existing_rec.get("state") not in TERMINAL_JOB_STATES:
                     id_state, dead_rc = self._check_identity(existing_rec)
                     if id_state == "ALIVE":
@@ -1018,8 +1096,22 @@ class JobSupervisorCore(object):
 
     def stop_job(self, job_id, estop=False):
         # type: (str, bool) -> Dict[str, Any]
-        with self._lock:
-            record = self._load_record(job_id)
+        clean_id = _validate_job_id(job_id)
+        with self._lock, self._job_file_lock(clean_id):
+            json_path = self._job_json_path(clean_id)
+            if not os.path.isfile(json_path):
+                tombstone = {
+                    "job_id": clean_id,
+                    "state": "STOPPED",
+                    "timed_out": False,
+                    "exit_code": None,
+                    "boot_id": str(self._boot_id_fn()),
+                    "cancelled_before_start": True,
+                    "signals_sent": [],
+                }
+                self._persist_record(tombstone)
+                return dict(tombstone)
+            record = self._load_record(clean_id)
             if record.get("state") in TERMINAL_JOB_STATES:
                 if record.get("state") != "STALE" and record.get("exit_code") is None:
                     self._populate_exit_code(record)
