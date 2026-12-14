@@ -475,15 +475,27 @@ async def test_pre_spawn_path_rejection_releases_claims_and_allows_relaunch(lab,
 
 
 @pytest.mark.parametrize("start_failure", [TimeoutError, ConnectionError, asyncio.CancelledError])
-@pytest.mark.parametrize("stop_unknown", [False, True])
-async def test_uncertain_start_releases_claims_only_after_confirmed_unknown_job(lab, start_failure, stop_unknown):
+@pytest.mark.parametrize("stop_mode", ["disconnect", "unknown_job_id", "durable_tombstone"])
+async def test_uncertain_start_releases_claims_only_after_durable_stop_tombstone_and_retains_on_unknown(
+    lab, start_failure, stop_mode
+):
     run = lab.robot.run_supervisor_cmd
 
     async def supervisor(payload):
         if payload["action"] == "start_job":
             raise start_failure("Start reply lost")
         if payload["action"] == "stop_job":
-            if stop_unknown:
+            if stop_mode == "durable_tombstone":
+                return {
+                    "ok": True,
+                    "job": {
+                        "job_id": payload["job_id"],
+                        "state": "STOPPED",
+                        "timed_out": False,
+                        "cancelled_before_start": True,
+                    },
+                }
+            if stop_mode == "unknown_job_id":
                 return {
                     "ok": False,
                     "error": "'Unknown job_id: {}'".format(payload["job_id"]),
@@ -494,18 +506,19 @@ async def test_uncertain_start_releases_claims_only_after_confirmed_unknown_job(
         return await run(payload)
 
     lab.robot.run_supervisor_cmd = supervisor
-    if stop_unknown and start_failure is asyncio.CancelledError:
+    durable_stopped = stop_mode == "durable_tombstone"
+    if durable_stopped and start_failure is asyncio.CancelledError:
         with pytest.raises(start_failure):
             await lab.client.post(PROFILE + "/launch", json=lab.body)
     else:
         response = await lab.client.post(PROFILE + "/launch", json=lab.body)
         assert response.status_code == 409
         assert response.json()["detail"] == (
-            "Trial launch failed" if stop_unknown else "Trial cleanup unconfirmed; resources retained")
+            "Trial launch failed" if durable_stopped else "Trial cleanup unconfirmed; resources retained")
     trial, = lab.app.state.runner_manager.trials.values()
     assert lab.coord.state == "DISARMED"
     await lab.coord.on_robot_state(dict(state="DISARMED", session_epoch=0, generation_id=0))
-    if stop_unknown:
+    if durable_stopped:
         assert trial.cleanup_complete
         manager = lab.app.state.runner_manager
         manager.claims.acquire("next", ["gpu_model_slot", "camera_rgb", "lidar_scan", "motion_lease", "bag_io"])
