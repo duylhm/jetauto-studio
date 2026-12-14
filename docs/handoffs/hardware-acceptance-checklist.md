@@ -13,7 +13,7 @@
 - [ ] Local PC verification gate passed: `pwsh -NoProfile -File scripts\verify_all.ps1` exited `0`.
 - [ ] Robot agent deployed ONLY by `orchestrator`:
   ```powershell
-  pwsh -NoProfile -File robot_side\deploy_to_robot.ps1 -RobotHost <ROBOT_IP> -RobotUser jetauto
+  pwsh -NoProfile -File robot_side\deploy_to_robot.ps1 -RobotHost jetauto@<ROBOT_IP>
   ```
   Confirm `~/jetauto_studio_agent/deploy_manifest.json` exists, record its SHA-256 below, and verify `/usr/bin/python3 -m py_compile` passed on all `robot_side/*.py` files.
 - [ ] Robot `ROS_MASTER_URI=http://127.0.0.1:11311`, `ROS_HOSTNAME=127.0.0.1`, `rosbridge_websocket` (`:9090`), and `web_video_server` (`:8080`) active; `/JETAUTO_SAFETY_GATE` running under `/usr/bin/python3`.

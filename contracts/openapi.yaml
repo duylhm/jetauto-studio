@@ -989,6 +989,7 @@ components:
           type: boolean
         control_lease_id:
           type: ["string", "null"]
+          description: Active private control lease proof required for authorization (missing/null yields HTTP 409 Active control lease required).
 
     ArmManualRequest:
       type: object
@@ -998,6 +999,7 @@ components:
           type: string
         control_lease_id:
           type: ["string", "null"]
+          description: Active private control lease proof required for authorization (missing/null yields HTTP 409 Active control lease required).
 
     ArmManualResponse:
       type: object
@@ -1036,6 +1038,7 @@ components:
           type: ["string", "null"]
         control_lease_id:
           type: ["string", "null"]
+          description: Redacted or active control lease identifier when applicable (never exposes another client's private proof).
         session_epoch:
           type: integer
         active_trial_id:
@@ -1275,6 +1278,7 @@ components:
           type: string
         control_lease_id:
           type: ["string", "null"]
+          description: Optional private control lease proof; when supplied it must match the active lease (when omitted, client_id must still own the active control lease or HTTP 409 is returned).
         parameters:
           type: object
           additionalProperties:
