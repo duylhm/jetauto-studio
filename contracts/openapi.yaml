@@ -3,7 +3,7 @@ info:
   title: JetAuto Lab Studio Local Control & Evaluation API
   version: 1.0.0
   description: >
-    Frozen REST API contract (contract_revision=1) for JetAuto Lab Studio v1.
+    Frozen REST API contract (contract_revision=2; CCR-001 optional control_lease_id, CCR-002 nullable min_clearance_m) for JetAuto Lab Studio v1.
     Bound strictly to loopback 127.0.0.1:8000 (single-instance OS lockfile, --workers 1).
     All non-health endpoints enforce Host/Origin allowlist (http://localhost:5173,
     http://127.0.0.1:5173) and per-session Bearer token authentication.
@@ -987,6 +987,8 @@ components:
           type: boolean
         confirm_clear:
           type: boolean
+        control_lease_id:
+          type: ["string", "null"]
 
     ArmManualRequest:
       type: object
@@ -994,6 +996,8 @@ components:
       properties:
         client_id:
           type: string
+        control_lease_id:
+          type: ["string", "null"]
 
     ArmManualResponse:
       type: object
@@ -1269,6 +1273,8 @@ components:
       properties:
         client_id:
           type: string
+        control_lease_id:
+          type: ["string", "null"]
         parameters:
           type: object
           additionalProperties:
@@ -1513,7 +1519,7 @@ components:
           type: number
           description: "UI label MUST read: Proxy SPL (Odom-aligned Euclid)"
         min_clearance_m:
-          type: number
+          type: ["number", "null"]
           description: "UI label MUST read: Min Raw LiDAR Range (sensor-origin, unadjusted for footprint)"
 
     RunManifest:
