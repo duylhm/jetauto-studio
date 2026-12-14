@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import io
 import json
 import os
 import subprocess
@@ -9,6 +10,7 @@ from typing import Any, Dict, List, Tuple
 
 import pytest
 
+from robot_side import job_supervisor as supervisor_module
 from robot_side.job_supervisor import (
     JobSupervisorCore,
     _spawn_with_posix_detached_log_pump,
@@ -368,9 +370,10 @@ def test_supervisor_cli_stdin_json_dispatch(tmp_path):
     assert resp["jobs"] == {}
 
 
-def _call_supervisor_cli(payload, timeout_sec=25):
-    # type: (Dict[str, Any], float) -> Dict[str, Any]
-    supervisor_script = Path(__file__).resolve().parents[1] / "job_supervisor.py"
+def _call_supervisor_cli(payload, timeout_sec=25, supervisor_script=None):
+    # type: (Dict[str, Any], float, Any) -> Dict[str, Any]
+    if supervisor_script is None:
+        supervisor_script = Path(__file__).resolve().parents[1] / "job_supervisor.py"
     proc = subprocess.Popen(
         [sys.executable, str(supervisor_script)],
         stdin=subprocess.PIPE,
@@ -689,5 +692,202 @@ def test_posix_detached_log_pump_closes_r_fd_and_w_fd_on_first_popen_failure(tmp
     for fd in allocated_fds:
         with pytest.raises(OSError):
             os.close(fd)
+
+
+@pytest.mark.parametrize("failure", ["open", "write", "close"])
+def test_log_pump_enospc_drains_stream_to_eof(tmp_path, monkeypatch, failure):
+    # Losing the log must never close the child's pipe before EOF.
+    class TrackedStream(io.BytesIO):
+        def close(self):
+            self.drained = self.tell() == len(self.getvalue())
+            super(TrackedStream, self).close()
+
+    def enospc(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    if failure == "open":
+        monkeypatch.setattr(supervisor_module, "RotatingJobLogWriter", enospc)
+    else:
+        monkeypatch.setattr(supervisor_module.RotatingJobLogWriter, failure, enospc)
+    stream = TrackedStream(b"first\n" + b"later\n" * 1000)
+    supervisor_module._pump_stream_to_rotating_log(stream, str(tmp_path / "log"), 64, 1)
+    assert stream.closed
+    assert stream.drained
+
+
+@pytest.mark.parametrize("failure", ["open", "write"])
+def test_log_pump_enospc_error_keeps_monitor_and_recorder_stoppable(tmp_path, failure):
+    worker = _write_cli_recorder(tmp_path / "recorder.py")
+    # Exceed pipe capacity, then acknowledge that the monitor drained all output.
+    source = worker.read_text(encoding="utf-8").replace(
+        "print('RECORDING_READY', flush=True)",
+        "for idx in range(512):\n"
+        "    print('X' * 1024, flush=True)\n"
+        "open(bag + '.drained', 'w').close()",
+    )
+    worker.write_text(source, encoding="utf-8")
+    state_dir = tmp_path / "state"
+    if failure == "open":
+        (state_dir / "logs" / "full.log").mkdir(parents=True)
+    # The wrapper is also used by the detached monitor subprocess, so write
+    # failure injection crosses CLI boundaries without any production test hook.
+    wrapper = tmp_path / "supervisor_wrapper.py"
+    wrapper.write_text(
+        "import sys\nfrom robot_side import job_supervisor as m\n"
+        "def enospc(self, data):\n"
+        "    raise OSError(28, 'No space left on device')\n"
+        + ("m.RotatingJobLogWriter.write = enospc\n" if failure == "write" else "")
+        + "m.__file__ = __file__\nsys.exit(m.main())\n",
+        encoding="utf-8",
+    )
+    bag = tmp_path / "full.bag"
+    try:
+        started = _call_supervisor_cli({
+            "action": "start_job", "state_dir": str(state_dir), "job_id": "full",
+            "role": "recorder", "stop_policy": "SIGINT_ONLY",
+            "argv": [sys.executable, str(worker), str(bag), "0"],
+            "cwd": str(tmp_path), "env": {"PYTHONUNBUFFERED": "1"},
+        }, timeout_sec=5, supervisor_script=wrapper)
+        assert _wait_until((tmp_path / "full.bag.drained").exists)
+        job = started["job"]
+        assert job["child_pid"] != job["pid"]
+        assert job["child_start_ticks"] is not None
+        running = _call_supervisor_cli({"action": "list_jobs", "state_dir": str(state_dir)})
+        assert running["jobs"]["full"]["state"] == "RUNNING"
+        assert supervisor_module.read_live_proc_start_ticks(job["pid"]) == job["proc_start_ticks"]
+        stopped = _call_supervisor_cli({
+            "action": "stop_job", "state_dir": str(state_dir), "job_id": "full",
+            "estop": True,
+        })["job"]
+        assert stopped["state"] == "STOPPED"
+        assert stopped["signals_sent"] == ["SIGINT"]
+        assert stopped["exit_code"] == 0
+        assert bag.exists()
+        assert not (tmp_path / "full.bag.active").exists()
+        persisted = json.loads((state_dir / "jobs" / "full.exit.json").read_text(encoding="utf-8"))
+        assert persisted["exit_code"] == 0
+    finally:
+        (tmp_path / "full.bag.release").write_text("release", encoding="utf-8")
+
+
+@pytest.mark.parametrize("action", ["stop_job", "stop_all", "check_disk_guard"])
+def test_monitor_death_with_surviving_verified_child_remains_alive_and_stoppable(tmp_path, action):
+    live_ticks = {202: 22}
+    signals = []
+
+    def signal_child(pgid, sig_name, proc):
+        assert pgid == 101
+        assert proc is None
+        signals.append(sig_name)
+        live_ticks.pop(202)
+
+    sup = JobSupervisorCore(
+        str(tmp_path), boot_id_fn=lambda: "boot", proc_start_ticks_fn=live_ticks.get,
+        signal_fn=signal_child, disk_free_mib_fn=lambda: 100.0,
+        sigint_only_timeout_sec=0.05,
+    )
+    sup._persist_record({
+        "job_id": "survivor", "boot_id": "boot", "pid": 101, "pgid": 101,
+        "proc_start_ticks": 11, "child_pid": 202, "child_start_ticks": 22,
+        "role": "recorder", "stop_policy": "SIGINT_ONLY", "state": "RUNNING",
+        "exit_code": None, "signals_sent": [],
+    })
+    assert sup.reconcile_jobs()["survivor"]["state"] == "RUNNING"
+    if action == "stop_job":
+        stopped = sup.stop_job("survivor", estop=True)
+    elif action == "stop_all":
+        stopped = sup.stop_all(estop=True)["survivor"]
+    else:
+        assert sup.check_disk_guard() == ["survivor"]
+        stopped = sup.reconcile_jobs()["survivor"]
+    assert signals == ["SIGINT"]
+    assert stopped["signals_sent"] == ["SIGINT"]
+    assert stopped["state"] == "STOPPED"
+
+
+@pytest.mark.parametrize("child_ticks", [None, 23])
+def test_monitor_death_never_signals_unverified_child(tmp_path, child_ticks):
+    signals = []
+    sup = JobSupervisorCore(
+        str(tmp_path), boot_id_fn=lambda: "boot",
+        proc_start_ticks_fn=lambda pid: child_ticks if pid == 202 else None,
+        signal_fn=lambda *args: signals.append(args),
+    )
+    sup._persist_record({
+        "job_id": "unverified", "boot_id": "boot", "pid": 101, "pgid": 101,
+        "proc_start_ticks": 11, "child_pid": 202, "child_start_ticks": 22,
+        "state": "RUNNING", "stop_policy": "SIGINT_ONLY",
+    })
+    assert sup.stop_job("unverified", estop=True)["state"] == "EXITED"
+    assert signals == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows recovered-child signal target")
+@pytest.mark.parametrize("monitor_ticks", [None, 99])
+def test_windows_monitor_death_signals_verified_child_not_stale_monitor(tmp_path, monkeypatch, monitor_ticks):
+    live_ticks = {101: monitor_ticks, 202: 22}
+    targets = []
+
+    def kill(pid, sig):
+        targets.append(pid)
+        live_ticks.pop(202, None)
+
+    sup = JobSupervisorCore(
+        str(tmp_path), boot_id_fn=lambda: "boot", proc_start_ticks_fn=live_ticks.get,
+        sigint_only_timeout_sec=0.05,
+    )
+    sup._persist_record({
+        "job_id": "survivor", "boot_id": "boot", "pid": 101, "pgid": 101,
+        "proc_start_ticks": 11, "child_pid": 202, "child_start_ticks": 22,
+        "role": "recorder", "state": "RUNNING", "stop_policy": "SIGINT_ONLY",
+    })
+    monkeypatch.setattr(supervisor_module.os, "kill", kill)
+    stopped = sup.stop_job("survivor", estop=True)
+    assert targets == [202]
+    assert stopped["signals_sent"] == ["SIGINT"]
+    assert stopped["state"] == "STOPPED"
+
+
+@pytest.mark.parametrize("failure", ["unexpected-pump", "exit-open", "exit-replace"])
+def test_exec_monitor_reaps_child_and_handles_exit_status_io_failure(tmp_path, failure):
+    wrapper = tmp_path / "monitor_wrapper.py"
+    wrapper.write_text(
+        "import builtins, sys\nfrom robot_side import job_supervisor as m\n"
+        "original_open = builtins.open\noriginal_replace = m.os.replace\n"
+        "def broken_pump(*args):\n    raise ValueError('unexpected log failure')\n"
+        "def broken_open(path, *args, **kwargs):\n"
+        "    if str(path).endswith('.exit.json.tmp'):\n"
+        "        raise OSError(28, 'No space left on device')\n"
+        "    return original_open(path, *args, **kwargs)\n"
+        "def broken_replace(src, dst):\n"
+        "    if str(src).endswith('.exit.json.tmp'):\n"
+        "        raise OSError(28, 'No space left on device')\n"
+        "    return original_replace(src, dst)\n"
+        + {
+            "unexpected-pump": "m._pump_stream_to_rotating_log = broken_pump\n",
+            "exit-open": "builtins.open = broken_open\n",
+            "exit-replace": "m.os.replace = broken_replace\n",
+        }[failure]
+        + "sys.exit(m.main())\n",
+        encoding="utf-8",
+    )
+    done = tmp_path / "child.done"
+    exit_path = tmp_path / "child.exit.json"
+    proc = subprocess.Popen(
+        [sys.executable, str(wrapper), "--exec-monitor", str(exit_path), "boot",
+         str(tmp_path / "log"), "64", "1", "--", sys.executable, "-c",
+         "import sys, time; time.sleep(0.2); open(sys.argv[1], 'w').close()", str(done)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+    )
+    out, err = proc.communicate(timeout=5)
+    assert proc.returncode == 0, err
+    assert err == ""
+    assert json.loads(out)["ok"] is True
+    assert done.exists(), "monitor returned before reaping its child"
+    assert not Path(str(exit_path) + ".tmp").exists()
+    if failure == "unexpected-pump":
+        assert json.loads(exit_path.read_text(encoding="utf-8"))["exit_code"] == 0
+    else:
+        assert not exit_path.exists()
 
 

@@ -339,8 +339,12 @@ class RotatingJobLogWriter(object):
 
 def _pump_stream_to_rotating_log(stream, log_path, max_bytes, backup_count):
     # type: (Any, str, int, int) -> None
-    writer = RotatingJobLogWriter(log_path, max_bytes=max_bytes, backup_count=backup_count)
+    writer = None  # type: Optional[RotatingJobLogWriter]
     try:
+        try:
+            writer = RotatingJobLogWriter(log_path, max_bytes=max_bytes, backup_count=backup_count)
+        except Exception:
+            pass
         while True:
             line = stream.readline()
             if not line:
@@ -349,13 +353,27 @@ def _pump_stream_to_rotating_log(stream, log_path, max_bytes, backup_count):
                 raw = line.encode("utf-8", errors="replace")
             else:
                 raw = line
-            writer.write(raw)
+            if writer is not None:
+                try:
+                    writer.write(raw)
+                except Exception:
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+                    writer = None
+                    # Keep draining after any log I/O failure so the child
+                    # neither blocks on a full pipe nor receives SIGPIPE.
     finally:
         try:
             stream.close()
         except Exception:
             pass
-        writer.close()
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
 
 
 def _monitor_signal_handler(signum, frame):
@@ -382,6 +400,7 @@ def _exec_monitor(exit_json_path, boot_id, log_path, max_bytes, backup_count, ch
             stderr=subprocess.STDOUT,
             close_fds=True,
         )
+        child_ticks = read_live_proc_start_ticks(int(child.pid))
     except OSError as exc:
         sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
         sys.stdout.flush()
@@ -395,6 +414,7 @@ def _exec_monitor(exit_json_path, boot_id, log_path, max_bytes, backup_count, ch
         "ok": True,
         "monitor_pid": int(os.getpid()),
         "child_pid": int(child.pid),
+        "child_start_ticks": int(child_ticks) if child_ticks is not None else None,
         "monitor_ticks": int(monitor_ticks),
     }) + "\n")
     sys.stdout.flush()
@@ -403,15 +423,24 @@ def _exec_monitor(exit_json_path, boot_id, log_path, max_bytes, backup_count, ch
         os.dup2(devnull.fileno(), 1)
     sys.stdout.close()
 
-    _pump_stream_to_rotating_log(child.stdout, log_path, max_bytes, backup_count)
+    try:
+        _pump_stream_to_rotating_log(child.stdout, log_path, max_bytes, backup_count)
+    except Exception:
+        pass
     rc = int(child.wait())
     result = {
         "boot_id": boot_id, "pid": os.getpid(), "proc_start_ticks": int(monitor_ticks),
         "child_pid": int(child.pid), "exit_code": rc, "finished_at": time.time(),
     }
-    with open(exit_json_path + ".tmp", "w", encoding="utf-8") as fh:
-        json.dump(result, fh, sort_keys=True)
-    os.replace(exit_json_path + ".tmp", exit_json_path)
+    try:
+        with open(exit_json_path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(result, fh, sort_keys=True)
+        os.replace(exit_json_path + ".tmp", exit_json_path)
+    except OSError:
+        try:
+            os.remove(exit_json_path + ".tmp")
+        except OSError:
+            pass
     return 0
 
 
@@ -419,7 +448,7 @@ def _spawn_with_detached_exit_monitor(
     argv_list, resolved_cwd, merged_env, exit_json_path, boot_id,
     log_path, log_max_bytes, log_backups,
 ):
-    # type: (List[str], str, Dict[str, str], str, str, str, int, int) -> Tuple[Any, int, int]
+    # type: (List[str], str, Dict[str, str], str, str, str, int, int) -> Tuple[Any, int, int, int, Optional[int]]
     options = {}  # type: Dict[str, Any]
     if os.name == "posix":
         options["start_new_session"] = True
@@ -442,6 +471,10 @@ def _spawn_with_detached_exit_monitor(
             raise OSError(handshake.get("error") or "Monitor failed to spawn child")
         ticks = int(handshake["monitor_ticks"])
         mon_pid = int(handshake.get("monitor_pid", proc.pid))
+        child_pid = int(handshake["child_pid"])
+        child_ticks = handshake.get("child_start_ticks")
+        if child_ticks is not None:
+            child_ticks = int(child_ticks)
     except Exception:
         proc.wait(timeout=5)
         raise
@@ -449,7 +482,7 @@ def _spawn_with_detached_exit_monitor(
         proc.stdout.close()
     # Retain Popen for reaping, but never treat the monitor's rc as the child's rc.
     proc._is_exit_monitor = True
-    return (proc, mon_pid, ticks)
+    return (proc, mon_pid, ticks, child_pid, child_ticks)
 
 
 def _validate_job_id(job_id):
@@ -577,6 +610,16 @@ class JobSupervisorCore(object):
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout_sec)
 
+    def _is_verified_child_alive(self, record):
+        # type: (Dict[str, Any]) -> bool
+        child_pid = record.get("child_pid")
+        child_ticks = record.get("child_start_ticks")
+        return (
+            child_pid is not None
+            and child_ticks is not None
+            and self._proc_start_ticks_fn(int(child_pid)) == int(child_ticks)
+        )
+
     def _check_identity(self, record):
         # type: (Dict[str, Any]) -> Tuple[str, Optional[int]]
         """Verify stored (boot_id, pid, proc_start_ticks) against the live OS."""
@@ -594,12 +637,16 @@ class JobSupervisorCore(object):
 
         live_ticks = self._proc_start_ticks_fn(int(record["pid"]))
         if live_ticks is None:
+            if self._is_verified_child_alive(record):
+                return ("ALIVE", None)
             exit_code = None  # type: Optional[int]
             if proc is not None and proc.poll() is not None:
                 exit_code = int(proc.returncode)
             return ("DEAD", exit_code)
 
         if int(live_ticks) != int(record.get("proc_start_ticks", -1)):
+            if os.name != "posix" and self._is_verified_child_alive(record):
+                return ("ALIVE", None)
             return ("STALE_TICKS", None)
 
         return ("ALIVE", None)
@@ -694,6 +741,8 @@ class JobSupervisorCore(object):
 
             monitor_pid = None  # type: Optional[int]
             monitor_ticks = None  # type: Optional[int]
+            child_pid = None  # type: Optional[int]
+            child_ticks = None  # type: Optional[int]
             exit_json_path = os.path.join(self._jobs_dir, "{}.exit.json".format(clean_id))
             for old_path in (exit_json_path, exit_json_path + ".tmp"):
                 try:
@@ -701,7 +750,7 @@ class JobSupervisorCore(object):
                 except FileNotFoundError:
                     pass
             if detached_log_pump:
-                proc, monitor_pid, monitor_ticks = _spawn_with_detached_exit_monitor(
+                proc, monitor_pid, monitor_ticks, child_pid, child_ticks = _spawn_with_detached_exit_monitor(
                     argv_list=argv_list,
                     resolved_cwd=resolved_cwd,
                     merged_env=merged_env,
@@ -755,6 +804,8 @@ class JobSupervisorCore(object):
                 "pgid": pgid,
                 "boot_id": boot_id,
                 "proc_start_ticks": int(ticks),
+                "child_pid": child_pid,
+                "child_start_ticks": child_ticks,
                 "state": "RUNNING",
                 "exit_code": None,
                 "log_path": log_path,
@@ -889,9 +940,20 @@ class JobSupervisorCore(object):
                 chk, _ = self._check_identity(record)
                 if chk != "ALIVE":
                     return
+                target_pgid = int(record["pgid"])
+                target_proc = proc
+                if os.name != "posix" and self._signal_fn is _default_signal_pgid:
+                    monitor_ticks = self._proc_start_ticks_fn(int(record["pid"]))
+                    if monitor_ticks != record.get("proc_start_ticks"):
+                        if not self._is_verified_child_alive(record):
+                            return
+                        # The monitor PID may have been reused. Only target the
+                        # surviving child whose creation time still matches.
+                        target_pgid = int(record["child_pid"])
+                        target_proc = None
                 signals_sent.append(sig_name)
                 record["signals_sent"] = list(signals_sent)
-                self._signal_fn(int(record["pgid"]), sig_name, proc)
+                self._signal_fn(target_pgid, sig_name, target_proc)
 
             if record.get("stop_policy") == STOP_POLICY_SIGINT_ONLY:
                 # CRITICAL SAFETY CONTRACT: NEVER escalate recorder to SIGTERM or SIGKILL,
