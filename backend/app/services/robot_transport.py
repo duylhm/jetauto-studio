@@ -18,6 +18,10 @@ class RobotTransport(Protocol):
     async def sftp_put_atomic(self, local_path: Path | str, remote_path: str) -> None: ...
     async def sftp_get_atomic(self, remote_path: str, local_path: Path | str) -> None: ...
     async def remote_sha256(self, remote_path: str) -> str: ...
+    async def read_remote_text(self, path: str) -> str: ...
+    async def write_remote_text_atomic(self, path: str, text: str) -> None: ...
+    async def list_remote_files(self, path: str) -> list[str]: ...
+    async def capture_goal(self, path: str, topic: str, overwrite: bool) -> dict: ...
     async def probe_system_health(self) -> RobotResourceMetrics: ...
     async def ssh_zero_velocity(self, reason: str = 'estop') -> None: ...
     async def restart_ros_service(self, service_name: str = 'start_app_node.service') -> str: ...
@@ -92,6 +96,61 @@ class AsyncSSHTransport:
         async with self._conn.start_sftp_client() as sftp:
             await sftp.put(str(local_path), remote_path + '.part')
             await sftp.posix_rename(remote_path + '.part', remote_path)
+
+    async def read_remote_text(self, path):
+        async with self._conn.start_sftp_client() as sftp:
+            async with sftp.open(path, 'r', encoding='utf-8') as stream:
+                return await stream.read()
+
+    async def write_remote_text_atomic(self, path, text):
+        async with self._conn.start_sftp_client() as sftp:
+            async with sftp.open(path + '.part', 'w', encoding='utf-8') as stream:
+                await stream.write(text)
+            await sftp.posix_rename(path + '.part', path)
+
+    async def list_remote_files(self, path):
+        async with self._conn.start_sftp_client() as sftp:
+            return [name for name in await sftp.listdir(path) if name not in ('.', '..')]
+
+    async def capture_goal(self, path, topic, overwrite):
+        # Keep raw RGB off the safety tunnel. Publish a complete file via link
+        # (exclusive create) or replace, even when two captures race.
+        code = """
+import json, os, sys, tempfile
+import rospy
+from cv_bridge import CvBridge
+from PIL import Image
+from sensor_msgs.msg import Image as Frame
+p = json.load(sys.stdin)
+target = p['path']
+directory = os.path.dirname(target)
+if os.path.realpath(directory) != directory:
+    raise ValueError('Unexpected goal directory')
+rospy.init_node('studio_capture_goal', anonymous=True, disable_signals=True)
+frame = rospy.wait_for_message(p['topic'], Frame, timeout=5.0)
+if not 0 <= rospy.get_time() - frame.header.stamp.to_sec() <= 1:
+    raise ValueError('Stale image')
+image = Image.fromarray(CvBridge().imgmsg_to_cv2(frame, 'rgb8'))
+with tempfile.NamedTemporaryFile(dir=directory, delete=False) as f:
+    tmp = f.name
+try:
+    image.save(tmp, format='PNG' if target.lower().endswith('.png') else 'JPEG')
+    if p['overwrite']:
+        os.replace(tmp, target)
+    else:
+        os.link(tmp, target)
+    print(json.dumps(dict(width=image.width, height=image.height)))
+except FileExistsError:
+    print(json.dumps(dict(exists=True)))
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+"""
+        result = json.loads(await self._python(code, dict(path=path, topic=topic, overwrite=overwrite),
+                                               ros_environment=True))
+        if result.get('exists'):
+            raise FileExistsError(path)
+        return result
 
     async def sftp_get_atomic(self, remote_path, local_path):
         target = Path(local_path)

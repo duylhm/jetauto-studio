@@ -1430,6 +1430,11 @@ async def test_restart_refused_during_command_and_after_lost_gate_ack(tmp_path, 
         gate.soft_stop()
         await coord.disarm()
         await coord.on_robot_state(dict(gate.snapshot(), stamp_ms=201))
+        if override:
+            # The earlier autonomous arm retains its 50 ms skew floor even
+            # after a manual handover whose acknowledgement was lost.
+            assert (await client.post("/api/robot/restart-ros")).status_code == 409
+            await coord.on_robot_state(dict(gate.snapshot(), stamp_ms=251))
         assert (await client.post("/api/robot/restart-ros")).status_code == 200
 
 
@@ -1850,6 +1855,17 @@ async def test_reconnect_confirms_stop_of_newer_gate_arm(tmp_path, remote):
         await coord.on_robot_state(dict(gate.snapshot(), generation_id=1, stamp_ms=100025))
         assert not coord.disarm_confirmed
     await coord.on_robot_state(dict(gate.snapshot(), timestamp=wall[0] + 0.010))
+    if remote != "DISARMED":
+        # A remote arm cannot erase the original autonomous arm skew floor.
+        assert not coord.disarm_confirmed
+        await coord.on_robot_state(dict(gate.snapshot(), stamp_ms=100051))
+    else:
+        # A previously unseen generation cannot acknowledge a reconnect
+        # DISARM until its stop stamp exceeds the send time plus skew.
+        assert not coord.disarm_confirmed
+        await coord.on_robot_state(dict(gate.snapshot(), stamp_ms=100150))
+        assert not coord.disarm_confirmed
+        await coord.on_robot_state(dict(gate.snapshot(), stamp_ms=100151))
     assert coord.disarm_confirmed
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000",
                            headers=AUTH_HEADERS) as client:
@@ -2037,3 +2053,49 @@ def test_unstamped_fault_uses_conservative_clock_floor_with_pc_40ms_ahead():
         pc[0] = 100.04 + ms / 1000
         ros._observe_camera({"header": {"stamp": {"secs": 100, "nsecs": ms * 1_000_000}}})
     assert ros.get_camera_health().status == "healthy"
+
+
+@pytest.mark.parametrize("remote", ["ARMED_MANUAL", "ARMED_AUTONOMOUS"])
+async def test_delayed_remote_arm_preserves_autonomous_skew_guard(tmp_path, remote):
+    ros = FakeRosbridge()
+    ros._wall_clock = lambda: 100.100
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), ros)
+    coord.set_autonomous_armed("current", 1)
+    ros.is_connected = False
+    await coord.on_link_loss()
+    ros.is_connected = True
+    ros._wall_clock = lambda: 100.110
+    prior = dict(state=remote, session_epoch=1, generation_id=2, stamp_ms=100070)
+    await coord.on_reconnect(prior)
+    for ms in (100090, 100150):
+        await coord.on_robot_state(dict(prior, state="DISARMED", stamp_ms=ms))
+        with pytest.raises(HTTPException, match="409"):
+            coord.assert_can_restart_ros()
+        assert not coord.disarm_confirmed
+    await coord.on_robot_state(dict(prior, state="DISARMED", stamp_ms=100151))
+    coord.assert_can_restart_ros()
+
+
+async def test_intermediate_generation_stop_cannot_ack_reconnect_disarm(tmp_path):
+    ros = FakeRosbridge()
+    ros._wall_clock = lambda: 100.
+    coord = SafetyCoordinator(settings_for(tmp_path), FakeTransport(), ros)
+    gate = SafetyGateCore()
+    coord.set_autonomous_armed("first", 1)
+    ros.is_connected = False
+    await coord.on_link_loss()
+    assert gate.arm_autonomous("second", 2, True, True, [])[0]
+    gate.soft_stop()
+    stale = gate.snapshot()
+    assert gate.arm_autonomous("third", 3, True, True, [])[0]
+    ros.is_connected = True
+    ros._wall_clock = lambda: 100.110
+    await coord.on_reconnect(dict(stale, stamp_ms=100080))
+    for ms in (100090, 100160):
+        await coord.on_robot_state(dict(stale, stamp_ms=ms))
+        assert not coord.disarm_confirmed and gate.state == "ARMED_AUTONOMOUS"
+        with pytest.raises(HTTPException, match="409"):
+            coord.assert_can_restart_ros()
+    gate.soft_stop()
+    await coord.on_robot_state(dict(gate.snapshot(), stamp_ms=100161))
+    coord.assert_can_restart_ros()
