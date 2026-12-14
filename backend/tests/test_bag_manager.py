@@ -1,13 +1,16 @@
 """Receipt ordering and real ROS1 readability protect the only robot copy."""
 import asyncio
 import hashlib
+import json
 from pathlib import Path
+import shutil
+import sys
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from rosbags.rosbag1 import Writer
+from rosbags.rosbag1 import Reader, Writer
 from rosbags.typesys import Stores, get_typestore
 
 from app.db import StudioDB
@@ -85,6 +88,138 @@ def rosbag_bytes(tmp_path, messages=True):
             msg = store.types['std_msgs/msg/String'](data='recorded')
             writer.write(conn, 1_000_000_000, store.serialize_ros1(msg, conn.msgtype))
     return path.read_bytes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('exit_code', [0, 1])
+async def test_bag_manager_integrates_with_real_job_supervisor_cli_across_invocations(tmp_path, exit_code):
+    supervisor = Path(__file__).resolve().parents[2] / 'robot_side' / 'job_supervisor.py'
+    state_dir, robot_dir = tmp_path / 'supervisor', tmp_path / 'robot'
+    fake_rosbag = tmp_path / 'fake_rosbag.py'
+    fake_rosbag.write_text('''import signal, sys, time
+from pathlib import Path
+from rosbags.rosbag1 import Writer
+from rosbags.typesys import Stores, get_typestore
+
+stopped = False
+def stop(signum, frame):
+    global stopped
+    stopped = True
+signal.signal(signal.SIGINT, stop)
+if hasattr(signal, 'SIGBREAK'):
+    signal.signal(signal.SIGBREAK, stop)
+bag = Path(sys.argv[sys.argv.index('-O') + 1])
+active = Path(str(bag) + '.active')
+store = get_typestore(Stores.ROS1_NOETIC)
+with Writer(active) as writer:
+    connection = writer.add_connection('/test', 'std_msgs/msg/String', typestore=store)
+    message = store.types['std_msgs/msg/String'](data='recorded by real subprocess')
+    writer.write(connection, 1_000_000_000, store.serialize_ros1(message, connection.msgtype))
+    bag.with_suffix('.ready').touch()
+    deadline = time.monotonic() + 30
+    while not stopped and time.monotonic() < deadline:
+        time.sleep(0.01)
+active.replace(bag)
+sys.exit(EXIT_CODE if stopped else 2)
+'''.replace('EXIT_CODE', str(exit_code)), encoding='utf-8')
+    db = database(tmp_path)
+
+    class LocalCLITransport(FakeBagTransport):
+        def __init__(self):
+            super().__init__()
+            self.cli_pids = []
+            self.deleted = []
+
+        async def ensure_remote_dir(self, path):
+            await asyncio.to_thread(Path(path).mkdir, parents=True, exist_ok=True)
+
+        async def list_remote_files(self, path):
+            return await asyncio.to_thread(lambda: sorted(p.name for p in Path(path).iterdir()))
+
+        async def run_supervisor_cmd(self, payload):
+            self.commands.append(payload)
+            request = dict(payload, state_dir=str(state_dir))
+            if payload['action'] == 'start_job':
+                assert payload['role'] == 'recorder' and payload['stop_policy'] == 'SIGINT_ONLY'
+                assert payload['argv'][:3] == ['rosbag', 'record', '-O']
+                request['argv'] = [sys.executable, str(fake_rosbag), '-O',
+                                   str(Path(payload['argv'][3])), *payload['argv'][4:]]
+            process = await asyncio.create_subprocess_exec(sys.executable, str(supervisor),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            self.cli_pids.append(process.pid)
+            try:
+                stdout, stderr = await asyncio.wait_for(process.communicate(json.dumps(request).encode()), 10)
+            except BaseException:
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+                raise
+            assert process.returncode == 0, (stdout.decode(), stderr.decode())
+            response = json.loads(stdout)
+            assert response['ok'] is True, response
+            return response
+
+        async def remote_sha256(self, path):
+            return await asyncio.to_thread(lambda: hashlib.sha256(Path(path).read_bytes()).hexdigest())
+
+        async def sftp_get_atomic(self, remote_path, local_path):
+            await asyncio.to_thread(shutil.copyfile, remote_path, local_path)
+
+        async def delete_remote_file(self, path):
+            # A fresh connection must see the committed receipt before unlink.
+            with db.connect() as conn:
+                receipt = conn.execute('SELECT * FROM deletion_receipts').fetchone()
+            assert receipt is not None and receipt['state'] == 'VERIFIED'
+            assert receipt['remote_sha256'] == receipt['local_sha256']
+            self.deleted.append(path)
+            await asyncio.to_thread(Path(path).unlink)
+
+    transport = LocalCLITransport()
+    # Use local paths as the robot filesystem; only the rosbag executable changes.
+    manager = BagSessionManager(db, transport, robot_bag_dir=robot_dir.as_posix())
+    record = await manager.reserve_and_start('exp1', 'run', 'vint', 'short_horizon_rgb_lidar',
+                                             tmp_path / 'pc_bags', auto_delete_robot_copy=True)
+    try:
+        async with asyncio.timeout(10):
+            while not Path(record.robot_path).with_suffix('.ready').exists():
+                await asyncio.sleep(0.01)
+        assert Path(record.robot_path + '.active').is_file()
+        # A fresh CLI must recover the live recorder and, later, its real exit code.
+        running = await transport.run_supervisor_cmd(dict(action='list_jobs'))
+        assert running['jobs'][record.session_id]['state'] == 'RUNNING'
+        assert running['jobs'][record.session_id]['exit_code'] is None
+        # Keep the manager's production 20s budget; fail early if exit persistence regresses.
+        async with asyncio.timeout(10):
+            done = await manager.stop_and_sync(record.session_id)
+        status = await transport.run_supervisor_cmd(dict(action='list_jobs'))
+        job = status['jobs'][record.session_id]
+        assert job['state'] in ('STOPPED', 'EXITED') and job['exit_code'] == exit_code
+        assert job['signals_sent'] == ['SIGINT']
+        persisted = json.loads((state_dir / 'jobs' / (record.session_id + '.exit.json')).read_text())
+        assert persisted['exit_code'] == exit_code
+        assert len(transport.cli_pids) >= 4 and len(set(transport.cli_pids)) == len(transport.cli_pids)
+        with db.connect() as conn:
+            receipts = conn.execute('SELECT * FROM deletion_receipts').fetchall()
+        if exit_code == 0:
+            assert done.state == 'CLEANUP_DONE' and done.remote_deleted
+            assert len(receipts) == 1 and receipts[0]['session_id'] == record.session_id
+            assert receipts[0]['message_count'] == receipts[0]['connections'] == receipts[0]['index_readable'] == 1
+            with Reader(Path(done.pc_final_path)) as reader:
+                assert reader.message_count == 1 and len(reader.connections) == 1
+                assert len(list(reader.messages())) == 1
+            assert transport.deleted == [record.robot_path]
+            assert not Path(record.robot_path).exists()
+        else:
+            assert done.state == 'RECOVERY_NEEDED' and not done.remote_deleted
+            assert done.error_message == 'Recorder exited unsuccessfully'
+            assert receipts == [] and transport.deleted == []
+            with Reader(Path(record.robot_path)) as reader:
+                assert reader.message_count == 1 and len(list(reader.messages())) == 1
+            assert not (tmp_path / 'pc_bags' / record.filename).exists()
+        assert not Path(record.robot_path + '.active').exists()
+    finally:
+        # Preserve SIGINT_ONLY cleanup even when a test assertion fails.
+        await transport.run_supervisor_cmd(dict(action='stop_job', job_id=record.session_id, estop=False))
 
 
 @pytest.mark.asyncio
