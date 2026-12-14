@@ -529,14 +529,26 @@ class SafetyCoordinator:
             raise HTTPException(409, 'Idle keys and explicit confirmation required')
         previous, revision = self.state, self._safety_revision
         self._check_clear(client_id, revision)
+        floor_ts = max(self._gate_robot_ts, self._last_arm_robot_ts or 0.0)
+        floor_epoch = self._gate_epoch
+
+        def issue_clear():
+            nonlocal floor_ts, floor_epoch
+            self._check_clear(client_id, revision)
+            floor_ts = max(self._gate_robot_ts, self._last_arm_robot_ts or 0.0)
+            floor_epoch = self._gate_epoch
+
         ack = await self._command('CLEAR_LATCH', SafetyState.DISARMED,
-                            before_send=lambda: self._check_clear(client_id, revision),
+                            before_send=issue_clear, session_epoch=floor_epoch,
                             keys_idle=True, fault_resolved=True)
         if self.state != previous or revision != self._safety_revision:
             raise HTTPException(409, 'Safety state changed while clearing')
         stamp = robot_stamp(ack)
-        if self._last_arm_robot_ts is not None and stamp is not None and stamp <= self._last_arm_robot_ts:
-            raise HTTPException(409, 'Clear acknowledgement predates the last arm')
+        if floor_ts > 0.0 or stamp is not None:
+            if (stamp is None or stamp <= floor_ts
+                    or type(ack.get('session_epoch')) is not int or ack['session_epoch'] < floor_epoch
+                    or not self._after_autonomous_arm(stamp)):
+                raise HTTPException(409, 'Clear acknowledgement lacks ordered gate evidence')
         # CLEAR_LATCH is an explicit disarm acknowledgement even while the
         # local latch intentionally rejects ordinary DISARMED broadcasts.
         self._last_gate_report = dict(ack)

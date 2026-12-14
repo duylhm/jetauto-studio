@@ -177,6 +177,11 @@ class RunnerManager:
                     if path_checks:
                         payload["path_checks"] = path_checks
                     result = await self.transport.run_supervisor_cmd(payload)
+                    if isinstance(result, dict) and result.get("ok") is False and not result.get("job"):
+                        # A structured pre-spawn rejection proves no job was
+                        # persisted. Exceptions still leave the start uncertain.
+                        trial.jobs.remove((spec, job_id))
+                        raise HTTPException(409, "Process did not start")
                     if result.get("ok") is not True or result.get("job", {}).get("state") != "RUNNING":
                         raise HTTPException(409, "Process did not start")
                     trial.started_jobs.add(job_id)
@@ -310,6 +315,13 @@ class RunnerManager:
                         result = await self.transport.run_supervisor_cmd(
                             dict(action="stop_job", job_id=job_id,
                                  estop=estop and spec.role != "recorder"))
+                        unknown = "Unknown job_id: " + job_id
+                        if (job_id not in trial.started_jobs and isinstance(result, dict)
+                                and result.get("ok") is False and not result.get("job")
+                                and result.get("error") in (unknown, repr(unknown))):
+                            # Supervisor KeyError strings include quotes. Only
+                            # an unconfirmed start can be proven never-started.
+                            continue
                         job = result.get("job", {})
                         if (result.get("ok") is not True or job.get("state") not in ("STOPPED", "EXITED")
                                 or job.get("timed_out")):

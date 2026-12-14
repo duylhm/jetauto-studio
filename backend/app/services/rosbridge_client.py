@@ -182,19 +182,22 @@ class RosbridgeClient:
             # Synchronous revalidation after queuing. ESTOP bypasses this lock.
             if before_send:
                 before_send()
+            prior_ts = robot_stamp(self.latest_robot_safety_state or {})
             await self.publish_safety_cmd(command, **fields)
 
             async def wait():
                 while True:
                     data = self.latest_robot_safety_state
                     if self._state_version > version and data:
-                        if (data.get('state') == expected_state
+                        stamp = robot_stamp(data)
+                        ordered = prior_ts is None or (stamp is not None and stamp > prior_ts)
+                        if (ordered and data.get('state') == expected_state
                             and ('config_revision' not in fields or data.get('config_revision') == fields['config_revision'])
                             and ('trial_id' not in fields or data.get('active_trial_id') == fields['trial_id'])
                             and ('generation_id' not in fields or data.get('generation_id') == fields['generation_id'])
                             and ('session_epoch' not in fields or data.get('session_epoch') == fields['session_epoch'])):
                             return data
-                        if data.get('state') in ('ESTOP_LATCHED', 'FAULT_LOCKED'):
+                        if ordered and data.get('state') in ('ESTOP_LATCHED', 'FAULT_LOCKED'):
                             raise RuntimeError('Robot rejected safety transition')
                     self._state_changed.clear()
                     if not self.is_connected:
