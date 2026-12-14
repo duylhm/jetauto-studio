@@ -1,6 +1,6 @@
 import { MAX_V, MAX_W, TELEOP_SEND_HZ } from "../types/contracts";
 
-export type ResetReason = "blur" | "hidden" | "disconnect" | "unmount";
+export type ResetReason = "blur" | "hidden" | "disconnect" | "unmount" | "epoch";
 type Velocity = { v: number; w: number };
 type Packet = Velocity & { seq: number; clientMonoMs: number; reason?: ResetReason };
 
@@ -63,8 +63,11 @@ export class TeleopController {
   }
 
   emergencyReset(reason: ResetReason) {
-    this.disarm();
-    this.send({ v: 0, w: 0 }, reason);
+    try {
+      this.send({ v: 0, w: 0 }, reason);
+    } finally {
+      this.disarm();
+    }
   }
 
   private stopTimer() {

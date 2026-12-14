@@ -77,9 +77,15 @@ function useTeleop() {
     // Synchronously cancel the old loop before another tick can use a new epoch or lease.
     const unsubscribe = useStudioStore.subscribe((s, previous) => {
       if ((previous.wsConnected && !s.wsConnected) || (robotLinked(previous) && !robotLinked(s))) reset("disconnect");
-      else if (s.safetyState !== previous.safetyState || s.sessionEpoch !== previous.sessionEpoch
+      else if (s.wsConnected !== previous.wsConnected
+        || s.safetyState !== previous.safetyState || s.sessionEpoch !== previous.sessionEpoch
         || s.controlLeaseId !== previous.controlLeaseId || s.isController !== previous.isController
-        || robotLinked(s) !== robotLinked(previous)) sync(s);
+        || robotLinked(s) !== robotLinked(previous)) {
+        // StudioClient already holds the new epoch/lease when the store notifies us.
+        // Attempt zero before sync clears held input or rearms the local controller.
+        if (ctrl.hasHeldKeys()) ctrl.emergencyReset("epoch");
+        sync(s);
+      }
     });
     window.addEventListener("keydown", keydown);
     window.addEventListener("keyup", keyup, true);

@@ -144,8 +144,9 @@ it("combines pad and keyboard, ignores typing, and stops on pointer cancellation
   expect(Socket.current.sent.at(-1)).toMatchObject({ v: 0, w: 0 });
 });
 
-it.each(["blur", "hidden", "unmount", "disconnect", "epoch"])("never replays held motion after %s", async loss => {
+it.each(["blur", "hidden", "unmount", "disconnect", "epoch", "state", "lease"])("never replays held motion after %s", async loss => {
   vi.useFakeTimers();
+  const sendTeleop = vi.spyOn(studioClient, "sendTeleop");
   const page = render(<ControlPage />);
   welcome();
   safety("ARMED_MANUAL");
@@ -158,10 +159,14 @@ it.each(["blur", "hidden", "unmount", "disconnect", "epoch"])("never replays hel
     welcome();
     safety("ARMED_MANUAL", 12);
     expect(button("W").getAttribute("aria-pressed")).toBe("false");
-  } else if (loss === "epoch") {
-    safety("ARMED_MANUAL", 12);
   } else {
     await act(async () => {
+      if (loss === "epoch") safety("ARMED_MANUAL", 12);
+      if (loss === "state") safety("DISARMED", 12);
+      if (loss === "lease") receive({
+        type: "session.welcome", client_id: id, role: "observer", control_lease_id: null,
+        lease_owner_client_id: "another", session_epoch: 12, config_revision: 1, safety_state: "ARMED_MANUAL",
+      });
       if (loss === "blur") fireEvent.blur(window);
       if (loss === "hidden") {
         vi.spyOn(document, "hidden", "get").mockReturnValue(true);
@@ -169,14 +174,55 @@ it.each(["blur", "hidden", "unmount", "disconnect", "epoch"])("never replays hel
       }
       if (loss === "unmount") page.unmount();
     });
-    expect(Socket.current.sent).toHaveLength(2);
-    expect(Socket.current.sent.at(-1)).toMatchObject({ type: "teleop.cmd", v: 0, w: 0 });
+    expect(sendTeleop).toHaveBeenLastCalledWith(0, 0);
+    // State/lease revocation must attempt a stop, but the client rejects invalid authority.
+    if (loss !== "state" && loss !== "lease") {
+      expect(Socket.current.sent).toHaveLength(2);
+      expect(Socket.current.sent.at(-1)).toMatchObject({ type: "teleop.cmd", v: 0, w: 0 });
+    }
+    if (loss !== "unmount") expect(button("W").getAttribute("aria-pressed")).toBe("false");
   }
   const count = Socket.current.sent.length;
   fireEvent.focus(window);
   fireEvent.keyDown(window, { code: "KeyW", repeat: true });
   tick(500);
   expect(Socket.current.sent).toHaveLength(count);
+});
+
+it.each(["epoch", "lease"] as const)("immediately zeros held W at the current %s without replaying it", change => {
+  vi.useFakeTimers();
+  render(<ControlPage />);
+  welcome();
+  safety("ARMED_MANUAL");
+  fireEvent.keyDown(window, { code: "KeyW" });
+  tick(50);
+  expect(Socket.current.sent).toHaveLength(1);
+  expect(Socket.current.sent[0]).toMatchObject({
+    type: "teleop.cmd", v: 0.22, w: 0, session_epoch: 11, control_lease_id: "private",
+  });
+
+  if (change === "epoch") safety("ARMED_MANUAL", 12);
+  else receive({
+    type: "session.welcome", client_id: id, role: "controller", control_lease_id: "replacement",
+    lease_owner_client_id: id, session_epoch: 11, config_revision: 1, safety_state: "ARMED_MANUAL",
+  });
+
+  // No timer advancement: the store notification itself must emit the zero.
+  expect(Socket.current.readyState).toBe(Socket.OPEN);
+  expect(Socket.current.sent).toHaveLength(2);
+  expect(Socket.current.sent[1]).toMatchObject({
+    type: "teleop.cmd", v: 0, w: 0,
+    session_epoch: change === "epoch" ? 12 : 11,
+    control_lease_id: change === "lease" ? "replacement" : "private",
+  });
+  expect(button("W").getAttribute("aria-pressed")).toBe("false");
+  fireEvent.keyDown(window, { code: "KeyW", repeat: true });
+  tick(500);
+  expect(Socket.current.sent).toHaveLength(2);
+  fireEvent.keyUp(window, { code: "KeyW" });
+  fireEvent.keyDown(window, { code: "KeyW" });
+  tick(50);
+  expect(Socket.current.sent.at(-1)).toMatchObject({ type: "teleop.cmd", v: 0.22, w: 0 });
 });
 
 it("stops held commands on robot link loss even when the browser socket stays open", async () => {

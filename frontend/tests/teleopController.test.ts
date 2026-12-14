@@ -40,6 +40,19 @@ describe("TeleopController", () => {
     expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ v: 0, w: 0 }));
   });
 
+  it("attempts an emergency zero before clearing held input", () => {
+    let heldDuringStop = false;
+    const ctrl = new TeleopController(packet => {
+      expect(packet).toMatchObject({ v: 0, w: 0, reason: "disconnect" });
+      heldDuringStop = ctrl.hasHeldKeys();
+    });
+    ctrl.arm();
+    ctrl.pressKey("KeyW");
+    ctrl.emergencyReset("disconnect");
+    expect(heldDuringStop).toBe(true);
+    expect(ctrl.hasHeldKeys()).toBe(false);
+  });
+
   it("rejects editable targets and keeps arrow aliases opt-in", () => {
     const ctrl = new TeleopController(vi.fn());
     for (const tag of ["input", "textarea", "select", "div"]) {
