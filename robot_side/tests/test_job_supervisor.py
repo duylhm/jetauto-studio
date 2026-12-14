@@ -368,6 +368,204 @@ def test_supervisor_cli_stdin_json_dispatch(tmp_path):
     assert resp["jobs"] == {}
 
 
+def _call_supervisor_cli(payload, timeout_sec=25):
+    # type: (Dict[str, Any], float) -> Dict[str, Any]
+    supervisor_script = Path(__file__).resolve().parents[1] / "job_supervisor.py"
+    proc = subprocess.Popen(
+        [sys.executable, str(supervisor_script)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
+    try:
+        out, err = proc.communicate(json.dumps(payload), timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate(timeout=5)
+        raise
+    assert proc.returncode == 0, "CLI failed: {} {}".format(out, err)
+    return json.loads(out)
+
+
+def _write_cli_recorder(script_path):
+    # type: (Path) -> Path
+    script_path.write_text(
+        "import os, signal, sys, time\n"
+        "bag, exit_code = sys.argv[1], int(sys.argv[2])\n"
+        "interrupted = False\n"
+        "def stop(signum, frame):\n"
+        "    global interrupted\n"
+        "    interrupted = True\n"
+        "signal.signal(signal.SIGINT, stop)\n"
+        "if hasattr(signal, 'SIGBREAK'):\n"
+        "    signal.signal(signal.SIGBREAK, stop)\n"
+        "with open(bag + '.active', 'w') as fh:\n"
+        "    fh.write('dummy recorder')\n"
+        "print('RECORDING_READY', flush=True)\n"
+        "deadline = time.monotonic() + 30\n"
+        "while not interrupted and time.monotonic() < deadline:\n"
+        "    if os.path.exists(bag + '.release'):\n"
+        "        break\n"
+        "    time.sleep(0.02)\n"
+        "os.replace(bag + '.active', bag)\n"
+        "sys.exit(exit_code)\n",
+        encoding="utf-8",
+    )
+    return script_path
+
+
+def test_cli_cross_invocation_recorder_sigint_persists_zero_exit_code(tmp_path):
+    worker = _write_cli_recorder(tmp_path / "recorder.py")
+    bag = tmp_path / "capture.bag"
+    active = tmp_path / "capture.bag.active"
+    state_dir = str(tmp_path / "state")
+    try:
+        started_at = time.monotonic()
+        started = _call_supervisor_cli({
+            "action": "start_job", "state_dir": state_dir,
+            "job_id": "bag-cli-0", "role": "recorder", "stop_policy": "SIGINT_ONLY",
+            "argv": [sys.executable, str(worker), str(bag), "0"],
+            "cwd": str(tmp_path), "env": {"PYTHONUNBUFFERED": "1"},
+        }, timeout_sec=5)
+        assert time.monotonic() - started_at < 5
+        assert started["ok"] is True
+        assert started["job"]["state"] == "RUNNING"
+        assert _wait_until(active.exists)
+
+        stopped = _call_supervisor_cli({
+            "action": "stop_job", "state_dir": state_dir,
+            "job_id": "bag-cli-0", "estop": False,
+        })
+        assert stopped["ok"] is True
+        assert stopped["job"]["state"] == "STOPPED"
+        assert stopped["job"]["exit_code"] == 0
+        assert stopped["job"]["signals_sent"] == ["SIGINT"]
+        assert bag.exists()
+        assert not active.exists()
+        log_path = Path(started["job"]["log_path"])
+        assert "RECORDING_READY" in log_path.read_text(encoding="utf-8")
+
+        listed = _call_supervisor_cli({"action": "list_jobs", "state_dir": state_dir})
+        assert listed["jobs"]["bag-cli-0"]["exit_code"] == 0
+    finally:
+        # Local fixture escape hatch if a broken signal path leaves the worker alive.
+        (tmp_path / "capture.bag.release").write_text("release", encoding="utf-8")
+
+
+@pytest.mark.parametrize("exit_code,action", [(3, "list_jobs"), (5, "stop_job")])
+def test_cli_cross_invocation_nonzero_exit_code_persisted_on_reconcile_and_stop(
+    tmp_path, exit_code, action
+):
+    worker = _write_cli_recorder(tmp_path / "recorder.py")
+    bag = tmp_path / "nonzero.bag"
+    state_dir = str(tmp_path / "state")
+    argv = ([sys.executable, "-c", "import sys; sys.exit(3)"] if action == "list_jobs"
+            else [sys.executable, str(worker), str(bag), "5"])
+    try:
+        started = _call_supervisor_cli({
+            "action": "start_job", "state_dir": state_dir,
+            "job_id": "nonzero", "role": "worker", "stop_policy": "SIGINT_THEN_TERM",
+            "argv": argv, "cwd": str(tmp_path), "env": {"PYTHONUNBUFFERED": "1"},
+        }, timeout_sec=5)
+        assert started["job"]["state"] == "RUNNING"
+        if action == "list_jobs":
+            def has_exited():
+                return _call_supervisor_cli({
+                    "action": "list_jobs", "state_dir": state_dir,
+                })["jobs"]["nonzero"]["state"] == "EXITED"
+            assert _wait_until(has_exited)
+        else:
+            assert _wait_until((tmp_path / "nonzero.bag.active").exists)
+        response = _call_supervisor_cli({
+            "action": action, "state_dir": state_dir, "job_id": "nonzero", "estop": False,
+        })
+        job = response["jobs"]["nonzero"] if action == "list_jobs" else response["job"]
+        assert response["ok"] is True
+        assert job["state"] == ("EXITED" if action == "list_jobs" else "STOPPED")
+        assert job["exit_code"] == exit_code
+        listed = _call_supervisor_cli({"action": "list_jobs", "state_dir": state_dir})
+        assert listed["jobs"]["nonzero"]["exit_code"] == exit_code
+    finally:
+        (tmp_path / "nonzero.bag.release").write_text("release", encoding="utf-8")
+
+
+@pytest.mark.parametrize("bad_field,bad_value", [
+    ("boot_id", "previous-boot"), ("proc_start_ticks", 999), ("pid", 999),
+    ("exit_code", "0"), ("exit_code", False), ("proc_start_ticks", None),
+])
+def test_reconcile_rejects_exit_status_from_wrong_identity_or_invalid_code(
+    tmp_path, bad_field, bad_value
+):
+    sup = JobSupervisorCore(
+        str(tmp_path), boot_id_fn=lambda: "boot-current", proc_start_ticks_fn=lambda pid: None,
+    )
+    record = {
+        "job_id": "guarded", "boot_id": "boot-current", "pid": 123,
+        "proc_start_ticks": 456, "state": "RUNNING", "exit_code": None,
+    }
+    jobs_dir = tmp_path / "jobs"
+    (jobs_dir / "guarded.json").write_text(json.dumps(record), encoding="utf-8")
+    result = dict(record)
+    result["exit_code"] = 0
+    result[bad_field] = bad_value
+    (jobs_dir / "guarded.exit.json").write_text(json.dumps(result), encoding="utf-8")
+
+    job = sup.reconcile_jobs()["guarded"]
+    assert job["state"] == "EXITED"
+    assert job["exit_code"] is None
+    assert sup.stop_job("guarded")["exit_code"] is None
+
+
+def test_cli_detached_spawn_failure_reports_error_without_running_job(tmp_path):
+    supervisor_script = Path(__file__).resolve().parents[1] / "job_supervisor.py"
+    proc = subprocess.Popen(
+        [sys.executable, str(supervisor_script)], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+    )
+    out, err = proc.communicate(json.dumps({
+        "action": "start_job", "state_dir": str(tmp_path / "state"),
+        "job_id": "missing", "role": "worker", "stop_policy": "SIGINT_THEN_TERM",
+        "argv": [str(tmp_path / "missing-binary")], "cwd": str(tmp_path),
+    }), timeout=5)
+    assert proc.returncode == 1, err
+    response = json.loads(out)
+    assert response["ok"] is False
+    assert response["error"]
+    assert not (tmp_path / "state" / "jobs" / "missing.json").exists()
+
+
+def test_cli_restart_discards_previous_exit_status_and_temporary_file(tmp_path):
+    worker = _write_cli_recorder(tmp_path / "recorder.py")
+    bag = tmp_path / "restart.bag"
+    state_dir = str(tmp_path / "state")
+    start = {
+        "action": "start_job", "state_dir": state_dir, "job_id": "restart",
+        "role": "recorder", "stop_policy": "SIGINT_ONLY", "cwd": str(tmp_path),
+        "argv": [sys.executable, str(worker), str(bag), "0"],
+        "env": {"PYTHONUNBUFFERED": "1"},
+    }
+    # Exercise a persisted job id across two independently monitored lifetimes.
+    try:
+        for attempt in range(2):
+            _call_supervisor_cli(start, timeout_sec=5)
+            assert _wait_until((tmp_path / "restart.bag.active").exists)
+            exit_path = tmp_path / "state" / "jobs" / "restart.exit.json"
+            assert not exit_path.exists()
+            assert not Path(str(exit_path) + ".tmp").exists()
+            running = _call_supervisor_cli({"action": "list_jobs", "state_dir": state_dir})
+            assert running["jobs"]["restart"]["state"] == "RUNNING"
+            assert running["jobs"]["restart"]["exit_code"] is None
+            stopped = _call_supervisor_cli({
+                "action": "stop_job", "state_dir": state_dir, "job_id": "restart",
+            })
+            assert stopped["job"]["exit_code"] == 0
+            if attempt == 0:
+                Path(str(exit_path) + ".tmp").write_text("stale", encoding="utf-8")
+    finally:
+        (tmp_path / "restart.bag.release").write_text("release", encoding="utf-8")
+
+
 def test_stop_all_under_estop_preserves_recorder_sigint_only_isolation(tmp_path):
     worker = _write_dummy_worker_script(tmp_path / "worker.py")
     sup = JobSupervisorCore(
