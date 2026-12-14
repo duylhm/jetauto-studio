@@ -35,6 +35,9 @@ class SafetyCoordinator:
         self._autonomous_arm_wall = None
         self._confirmed_arm = None
         self._highest_generation_id = 0
+        self._pending_autonomous = None
+        self.runner_manager = None
+        self.max_v, self.max_w = settings.max_v, settings.max_w
         self._disarm_wall = None
         self._early_disarm = None
         self._disarm_ack = None
@@ -194,10 +197,14 @@ class SafetyCoordinator:
             if self._last_arm_robot_ts is not None or self._gate_robot_ts or stamp is not None:
                 if stamp is None or stamp < self._disarm_wall - MAX_CLOCK_SKEW_SEC:
                     return False
-            # A newer stopped generation also supersedes the old single-slot arm.
-            if self._arm_generation is not None and (
-                    type(generation) is not int or generation < self._arm_generation):
-                return False
+            if self._arm_generation is not None:
+                if type(generation) is not int or generation < self._arm_generation:
+                    return False
+                # An unseen intermediate generation may have stopped before reconnect.
+                if generation > self._arm_generation:
+                    upper = math.nextafter(self._disarm_wall + MAX_CLOCK_SKEW_SEC, math.inf)
+                    if stamp is None or stamp <= upper:
+                        return False
         elif self._last_arm_robot_ts is not None:
             # Lease expiry or goal completion must follow a witnessed active arm.
             if self.state not in ARMED or self._confirmed_arm is None:
@@ -292,11 +299,9 @@ class SafetyCoordinator:
                         and (self._arm_epoch is None or self._arm_generation is None
                              or generation > self._arm_generation)):
                     self._arm_epoch, self._arm_generation = epoch, generation
-                    self._autonomous_arm_wall = None
                 elif (remote == SafetyState.ARMED_MANUAL and type(epoch) is int
                       and (self._arm_epoch is None or epoch > self._arm_epoch)):
                     self._arm_epoch, self._arm_generation = epoch, None
-                    self._autonomous_arm_wall = None
             matches = (self._arm_generation is None if remote == SafetyState.ARMED_MANUAL else
                        generation == self._arm_generation and
                        data.get('active_trial_id', self.active_trial_id) == self.active_trial_id)
@@ -326,6 +331,8 @@ class SafetyCoordinator:
         await self.notify()
 
     async def on_runner_status(self, data):
+        if self.runner_manager:
+            self.runner_manager.on_runner_status(data)
         if data.get('runner_state', data.get('state')) == 'FAULT':
             # The gate preserves its E-STOP reason if a runner fails while
             # latched. Retain this independent evidence for the clear guard.
@@ -360,8 +367,8 @@ class SafetyCoordinator:
         # Even a timeout can mean the gate applied the command.
         self._gate_epoch = self._arm_epoch = epoch
         self._arm_generation = generation
-        self._autonomous_arm_wall = (getattr(self.rosbridge, '_wall_clock', time.time)()
-                                     if generation is not None else None)
+        if generation is not None:
+            self._autonomous_arm_wall = getattr(self.rosbridge, '_wall_clock', time.time)()
         self._invalidate_disarm()
 
     def _invalidate_disarm(self, *, preserve_request=False):
@@ -417,7 +424,7 @@ class SafetyCoordinator:
 
     def arm_response(self):
         return ArmManualResponse(safety_state=self.state, control_lease_id=self.control_lease_id,
-            session_epoch=self.session_epoch, teleop_lease_ms=250, max_v=self.settings.max_v, max_w=self.settings.max_w)
+            session_epoch=self.session_epoch, teleop_lease_ms=250, max_v=self.max_v, max_w=self.max_w)
 
     async def handle_teleop_cmd(self, client_id, control_lease_id, session_epoch, seq, v, w, **unused):
         if (self.state != SafetyState.ARMED_MANUAL or client_id != self.lease_owner_client_id
@@ -426,8 +433,8 @@ class SafetyCoordinator:
             return False
         self.last_seq = seq
         try:
-            await self.rosbridge.publish_teleop(max(-self.settings.max_v, min(self.settings.max_v, v)),
-                max(-self.settings.max_w, min(self.settings.max_w, w)), session_epoch, seq, control_lease_id)
+            await self.rosbridge.publish_teleop(max(-self.max_v, min(self.max_v, v)),
+                max(-self.max_w, min(self.max_w, w)), session_epoch, seq, control_lease_id)
             return True
         except Exception:
             await self.on_link_loss()
@@ -499,14 +506,68 @@ class SafetyCoordinator:
         await self.notify()
         return self.snapshot()
 
+    async def trigger_fault(self, reason):
+        self._record_fault(reason, {})
+        if self.state == SafetyState.ESTOP_LATCHED:
+            return
+        self.state, self.fault_reason = SafetyState.FAULT_LOCKED, reason
+        self._invalidate()
+        self._sync()
+        try:
+            await self.rosbridge.publish_safety_cmd('FAULT', reason=reason)
+        except Exception:
+            if self.transport.is_connected:
+                try:
+                    await asyncio.wait_for(self.transport.ssh_zero_velocity(reason=reason), 3)
+                except Exception:
+                    pass
+        await self.notify()
+
+    @property
+    def highest_generation_id(self):
+        return self._highest_generation_id
+
+    async def arm_autonomous(self, trial_id, generation_id, revalidate):
+        async with self._arm_transition():
+            revision = self._safety_revision
+
+            def issue():
+                revalidate()
+                if (generation_id <= self._highest_generation_id or not self.disarm_confirmed
+                        or self.state != SafetyState.DISARMED or revision != self._safety_revision):
+                    raise HTTPException(409, 'Autonomous arm interrupted')
+                self._pending_autonomous = (trial_id, generation_id)
+                self._issuing_arm(self._gate_epoch, generation_id)
+
+            try:
+                ack = await self._command('ARM_AUTONOMOUS', SafetyState.ARMED_AUTONOMOUS,
+                    before_send=issue, trial_id=trial_id, generation_id=generation_id,
+                    runner_ready=True, sensor_healthy=True)
+                revalidate()
+                if (self._pending_autonomous is None or self.disarm_confirmed
+                        or revision != self._safety_revision or ack.get('active_trial_id') != trial_id
+                        or type(ack.get('generation_id')) is not int or ack['generation_id'] != generation_id):
+                    raise HTTPException(409, 'Autonomous acknowledgement interrupted')
+                self.set_autonomous_armed(trial_id, generation_id)
+            except (Exception, asyncio.CancelledError):
+                if self._pending_autonomous is not None:
+                    await self.disarm(reason='autonomous_arm_failed')
+                raise
+            finally:
+                self._pending_autonomous = None
+        await self.notify()
+
     def set_autonomous_armed(self, trial_id, generation_id):
-        if type(generation_id) is not int or generation_id <= self._highest_generation_id:
+        pending = self._pending_autonomous == (trial_id, generation_id)
+        if (type(generation_id) is not int or generation_id < self._highest_generation_id
+                or (generation_id == self._highest_generation_id and not pending)):
             raise HTTPException(409, 'generation_id must strictly increase')
         if self.state != SafetyState.DISARMED:
             raise HTTPException(409, 'DISARMED required')
         self._highest_generation_id = generation_id
         # Autonomous arms retain the manual epoch, including through soft_stop.
-        self._issuing_arm(self._gate_epoch, generation_id)
+        if not pending:
+            self._issuing_arm(self._gate_epoch, generation_id)
         self.state = SafetyState.ARMED_AUTONOMOUS
         self.active_trial_id, self.generation_id = trial_id, generation_id
         self._sync()

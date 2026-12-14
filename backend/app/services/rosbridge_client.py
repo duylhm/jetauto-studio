@@ -42,6 +42,7 @@ class RosbridgeClient:
         self._pending = {}
         self._arrivals = deque(maxlen=5)
         self._stamps = deque(maxlen=5)
+        self._scan_samples = deque(maxlen=5)
         self._last_fresh = None
         self._last_stamp = None
         self._stagnant = False
@@ -75,6 +76,7 @@ class RosbridgeClient:
         await self.disconnect()
         self._arrivals.clear()
         self._stamps.clear()
+        self._scan_samples.clear()
         self._last_stamp = self._last_fresh = None
         self._stagnant = False
         self.latest_robot_safety_state = None
@@ -119,16 +121,22 @@ class RosbridgeClient:
         await self._send({'op': 'publish', 'topic': topic, 'msg': {'data': json.dumps(data, allow_nan=False)}})
 
     async def query_cmd_vel_publishers(self):
+        return await self._query_rosapi('publishers', {'topic': '/jetauto_controller/cmd_vel'})
+
+    async def query_nodes(self):
+        return await self._query_rosapi('nodes', {})
+
+    async def _query_rosapi(self, name, args):
         request_id = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         try:
-            await self._send({'op': 'call_service', 'service': '/rosapi/publishers', 'id': request_id,
-                              'args': {'topic': '/jetauto_controller/cmd_vel'}})
+            await self._send({'op': 'call_service', 'service': '/rosapi/' + name, 'id': request_id,
+                              'args': args})
             packet = await asyncio.wait_for(future, 2)
-            if not packet.get('result', True) or not isinstance(packet.get('values', {}).get('publishers'), list):
-                raise ConnectionError('Publisher audit unavailable')
-            return packet['values']['publishers']
+            if not packet.get('result', True) or not isinstance(packet.get('values', {}).get(name), list):
+                raise ConnectionError('ROS audit unavailable')
+            return packet['values'][name]
         finally:
             self._pending.pop(request_id, None)
 
@@ -155,6 +163,9 @@ class RosbridgeClient:
                     data = self.latest_robot_safety_state
                     if self._state_version > version and data:
                         if (data.get('state') == expected_state
+                            and ('config_revision' not in fields or data.get('config_revision') == fields['config_revision'])
+                            and ('trial_id' not in fields or data.get('active_trial_id') == fields['trial_id'])
+                            and ('generation_id' not in fields or data.get('generation_id') == fields['generation_id'])
                             and ('session_epoch' not in fields or data.get('session_epoch') == fields['session_epoch'])):
                             return data
                         if data.get('state') in ('ESTOP_LATCHED', 'FAULT_LOCKED'):
@@ -263,6 +274,18 @@ class RosbridgeClient:
                     future.set_exception(ConnectionError('Rosbridge disconnected'))
             await self._emit('disconnect')
 
+    def get_topic_health(self, topic):
+        if topic != '/scan' or len(self._scan_samples) < 2 or not self.is_connected:
+            return None
+        first, start = self._scan_samples[0]
+        last, end = self._scan_samples[-1]
+        now = self._clock()
+        count = len(self._scan_samples)
+        hz = min((count - 1) / max(end - start, last - first), count / max(now - first, 1e-9))
+        age = max(now - last, self._wall_clock() - end)
+        return TopicHealthStatus(topic=topic, hz=round(hz, 5), age_sec=age,
+                                 status='healthy' if hz >= 5 and age <= 1 else 'fault')
+
     async def _radar(self, topic, msg):
         if topic == '/odom':
             pose, twist = msg['pose']['pose'], msg['twist']['twist']
@@ -271,6 +294,12 @@ class RosbridgeClient:
                 yaw_rad=math.atan2(2*(q['w']*q['z']+q['x']*q['y']), 1-2*(q['y']**2+q['z']**2)),
                 vx=twist['linear']['x'], wz=twist['angular']['z'], stamp_sec=self._stamp(msg))
         elif topic == '/scan':
+            stamp = self._stamp(msg)
+            if (not math.isfinite(stamp) or stamp <= 0 or stamp > self._wall_clock() + MAX_CLOCK_SKEW_SEC
+                    or (self._scan_samples and stamp <= self._scan_samples[-1][1])):
+                self._scan_samples.clear()
+            else:
+                self._scan_samples.append((self._clock(), stamp))
             self._telemetry['scan'] = {k: msg[k] for k in ('angle_min', 'angle_max', 'angle_increment', 'range_min', 'range_max')}
             self._telemetry['scan'].update(frame_id=msg['header'].get('frame_id', ''), stamp_sec=self._stamp(msg),
                 ranges=[r if isinstance(r, (int, float)) and math.isfinite(r) and 0 < r and msg['range_min'] <= r <= msg['range_max'] else None for r in msg['ranges']])

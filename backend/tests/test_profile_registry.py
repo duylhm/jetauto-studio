@@ -1,0 +1,381 @@
+"""Offline DSL, transfer and autonomous admission regressions."""
+import asyncio
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
+
+from httpx import ASGITransport, AsyncClient
+import pytest
+import yaml
+
+from app.services.profile_registry import PathContainmentError, ProfileRegistry, ProfileValidationError
+from app.services.runner_manager import ResourceBusyError, ResourceClaimTable
+from app.main import create_app
+from test_safety_coordinator import AUTH_HEADERS, FakeRosbridge, FakeTransport, settings_for
+
+ROOT = Path(__file__).resolve().parents[2]
+DEPLOY = "/home/jetauto/visualnav-transformer/deployment"
+MODELS = DEPLOY + "/config/models.yaml"
+ROBOT = DEPLOY + "/config/robot.yaml"
+GOALS = DEPLOY + "/topomaps/images"
+PROFILE = "/api/profiles/vint_short_horizon"
+PARAMS = dict(max_v=0.15, max_w=0.4, frame_rate=5.0)
+
+
+def test_rejects_path_traversal_and_preserves_metacharacters_as_literal_argv():  # Review Focus #5
+    reg = ProfileRegistry(ROOT / "profiles", ROOT / "contracts" / "profile.schema.json")
+    with pytest.raises(PathContainmentError):
+        reg.build_process_specs("vint_short_horizon", {"goal": "../../etc/passwd"})
+
+    specs = reg.build_process_specs("vint_short_horizon", {"goal": "my goal; echo pwned.png", "waypoint": 3})
+    runner_argv = specs[0].argv
+    assert "/home/jetauto/visualnav-transformer/deployment/topomaps/images/my goal; echo pwned.png" in runner_argv
+    assert "3" in runner_argv
+    for bad in ("..\\evil.png", "/etc/passwd", "/etc/bad.png", "a\x00.png", "bad.sh", "../images2/a.png"):
+        with pytest.raises(PathContainmentError):
+            reg.build_process_specs("vint_short_horizon", {"goal": bad})
+
+
+def test_schema_bounds_and_presets(tmp_path):
+    schema = ROOT / "contracts/profile.schema.json"
+    reg = ProfileRegistry(ROOT / "profiles", schema)
+    assert [item.id for item in reg.list_profiles()] == ["vint_short_horizon"]
+    for bad in ({"waypoint": 5}, {"waypoint": True}, {"extra": 0}, {"close_threshold": float("nan")}):
+        with pytest.raises(ProfileValidationError):
+            reg.build_process_specs("vint_short_horizon", bad)
+    (tmp_path / "broken.yaml").write_text("schema_version: '2.0'")
+    with pytest.raises(ProfileValidationError):
+        ProfileRegistry(tmp_path, schema)
+
+
+def test_duplicate_gpu_claim_is_atomic():
+    table = ResourceClaimTable()
+    table.acquire("a", ["gpu_model_slot"])
+    with pytest.raises(ResourceBusyError):
+        table.acquire("b", ["camera_rgb", "gpu_model_slot"])
+    table.acquire("c", ["camera_rgb"])
+    table.release("a")
+    table.acquire("d", ["gpu_model_slot"])
+
+
+class Robot(FakeTransport):
+    def __init__(self):
+        super().__init__()
+        self.files = {ROBOT: b"max_v: 0.22\nmax_w: 0.55\nframe_rate: 4.0\nextra: 9\n",
+                      MODELS: b"vint:\n  config_path: config/vint.yaml\n  ckpt_path: model_weights/vint.pt\n"}
+        self.puts = []
+        self.jobs = {}
+        self.model_started = asyncio.Event()
+        self.bad_sha = False
+
+    async def sftp_get_atomic(self, remote_path, local_path):
+        Path(local_path).write_bytes(self.files[remote_path])
+
+    async def sftp_put_atomic(self, local_path, remote_path):
+        self.puts.append(remote_path)
+        self.files[remote_path + ".part"] = Path(local_path).read_bytes()
+        self.files[remote_path] = self.files.pop(remote_path + ".part")
+
+    async def remote_sha256(self, remote_path):
+        return "0" * 64 if self.bad_sha else hashlib.sha256(self.files[remote_path]).hexdigest()
+
+    async def capture_goal(self, path, topic, overwrite):
+        assert topic == "/astra_cam/rgb/image_raw"
+        if not overwrite and path in self.files:
+            raise FileExistsError
+        self.files[path] = b"frame"
+        return {"width": 640, "height": 480}
+
+    async def run_supervisor_cmd(self, payload):
+        self.supervisor_cmds.append(payload)
+        if payload["action"] == "reconcile_jobs":
+            return {"ok": True, "jobs": self.jobs.copy()}
+        job_id = payload["job_id"]
+        if payload["action"] == "start_job":
+            self.jobs[job_id] = dict(job_id=job_id, role=payload["role"], state="RUNNING")
+            if payload["role"] == "model":
+                argv = payload["argv"]
+                self.ids = dict(trial_id=argv[argv.index("--trial-id") + 1],
+                                generation_id=int(argv[argv.index("--generation-id") + 1]))
+                self.model_started.set()
+        else:
+            self.jobs[job_id]["state"] = "STOPPED"
+        return {"ok": True, "job": self.jobs[job_id]}
+
+    async def reserve_and_start(self, **kwargs):
+        assert kwargs["preset_id"] == "short_horizon_rgb_lidar"
+        self.jobs["bag"] = dict(job_id="bag", role="recorder", state="RUNNING")
+        return SimpleNamespace(session_id="bag", state="RECORDING")
+
+    async def stop_and_sync(self, session_id):
+        self.jobs[session_id]["state"] = "STOPPED"
+        return SimpleNamespace(state="FINALIZED")
+
+
+class Bridge(FakeRosbridge):
+    async def command_and_wait(self, command, expected_state, before_send=None, **fields):
+        ack = await super().command_and_wait(command, expected_state, before_send, **fields)
+        ack.update(active_trial_id=fields.get("trial_id"), generation_id=fields.get("generation_id", 0),
+                   config_revision=fields.get("config_revision", 1), stamp_ms=1000)
+        await self._safety_state_cb(ack)
+        return ack
+
+    async def query_nodes(self):
+        return ["/JETAUTO_PD_CONTROLLER"]
+
+    def get_topic_health(self, topic):
+        assert topic == "/scan"
+        return self.get_camera_health().model_copy(update={"topic": topic})
+
+
+@pytest.fixture
+async def lab(tmp_path):
+    robot, ros = Robot(), Bridge()
+    app = create_app(settings_for(tmp_path), transport=robot, rosbridge=ros, bag_manager=robot)
+    coord = app.state.safety_coordinator
+    lease = coord.claim_control("ctrl").control_lease_id
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8000",
+                           headers=AUTH_HEADERS) as client:
+        yield SimpleNamespace(robot=robot, ros=ros, coord=coord, client=client, app=app,
+                              body=dict(client_id="ctrl", control_lease_id=lease, parameters={}))
+
+
+async def test_contract_and_options(lab):
+    frozen = yaml.safe_load((ROOT / "contracts/openapi.yaml").read_text(encoding="utf-8"))
+    schema = lab.app.openapi()
+    for path, methods in frozen["paths"].items():
+        if path.startswith("/api/profiles") or path in ("/api/robot/params", "/api/robot/capture-goal"):
+            for method, expected in methods.items():
+                op = schema["paths"][path][method]
+                assert op["operationId"] == expected["operationId"]
+                for code, response in expected["responses"].items():
+                    result = op["responses"][code]["content"]["application/json"]["schema"]
+                    assert result["$ref"].endswith("/ErrorResponse") if code != "200" else (
+                        result == response["content"]["application/json"]["schema"])
+    assert len((await lab.client.get("/api/profiles")).json()["profiles"]) == 1
+    assert (await lab.client.get(PROFILE)).json()["parameters"][0]["key"] == "model"
+    assert (await lab.client.get("/api/profiles/bad")).status_code == 404
+    assert (await lab.client.get("/api/profiles/options/bad")).status_code == 404
+    result = await lab.client.get("/api/profiles/options/robot:vint_models_yaml")
+    assert result.json()["options"] == [{"label": "vint", "value": "vint"}]
+
+
+async def upload(lab, filename="custom.pth", key="custom"):
+    return await lab.client.post(PROFILE + "/upload-weight", data={"model_key": key},
+                                 files={"file": (filename, b"weights")})
+
+
+async def test_upload_guards_and_registration(lab):
+    robot = lab.robot
+    old = robot.files[MODELS]
+    robot.metrics.disk_free_mib = 1536
+    assert (await upload(lab)).status_code == 409
+    robot.metrics.disk_free_mib = 1537
+    assert (await upload(lab, "file.sh")).status_code == 409
+    assert (await upload(lab, key="../bad")).status_code == 422
+    assert robot.puts == []
+    result = await upload(lab)
+    assert result.status_code == 200
+    data = result.json()
+    assert data["sha256"] == hashlib.sha256(b"weights").hexdigest()
+    assert robot.files[data["remote_path"]] == b"weights"
+    assert robot.files[MODELS + ".bak"] == old
+    assert robot.puts == [data["remote_path"], MODELS + ".bak", MODELS]
+    entry = yaml.safe_load(robot.files[MODELS])["custom"]
+    assert entry["config_path"] == "config/vint.yaml"
+    assert entry["ckpt_path"].endswith("custom.pth")
+    assert not any(name.endswith(".part") for name in robot.files)
+
+
+async def test_bad_sha_never_registers(lab):
+    lab.robot.bad_sha = True
+    assert (await upload(lab)).status_code == 409
+    assert MODELS not in lab.robot.puts
+
+
+async def test_disarmed_only_config_revision_backup_and_gate(lab):
+    path = "/api/robot/params"
+    old = lab.robot.files[ROBOT]
+    for bad in (dict(max_v=0.35), dict(max_w=0.80), dict(frame_rate=11)):
+        assert (await lab.client.put(path, json=PARAMS | bad)).status_code == 422
+    for state in ("ARMED_AUTONOMOUS", "ARMED_MANUAL", "FAULT_LOCKED", "ESTOP_LATCHED"):
+        lab.coord.state = state
+        assert (await lab.client.put(path, json=PARAMS)).status_code == 409
+    assert not lab.robot.puts
+    lab.coord.state = "DISARMED"
+    result = await lab.client.put(path, json=PARAMS)
+    assert result.status_code == 200
+    assert lab.robot.files[ROBOT + ".bak"] == old
+    assert yaml.safe_load(lab.robot.files[ROBOT])["extra"] == 9
+    assert lab.ros.safety_cmds[-1] == dict(command="UPDATE_CONFIG", max_v=.15, max_w=.4, config_revision=2)
+    assert result.json()["config_revision"] == lab.coord.config_revision == 2
+    assert (await lab.client.get(path)).json() == result.json()
+    assert lab.coord.arm_response().max_v == .15
+
+
+async def test_capture_containment_and_exclusive_create(lab):
+    path = "/api/robot/capture-goal"
+    for bad in ("../x.png", "/etc/img.jpg", "a\\x.png", "image.sh", "a\x00.png"):
+        assert (await lab.client.post(path, json={"filename": bad})).status_code == 422
+    for name in ("goal 1.png", "goal.jpg"):
+        result = await lab.client.post(path, json={"filename": name})
+        assert result.status_code == 200 and result.json()["saved_robot_path"] == GOALS + "/" + name
+        assert lab.robot.files[GOALS + "/" + name] == b"frame"
+        assert (await lab.client.post(path, json={"filename": name})).status_code == 409
+        assert (await lab.client.post(path, json=dict(filename=name, overwrite=True))).status_code == 200
+
+
+@pytest.mark.parametrize("failure", ["mem", "disk", "hz", "age", "publisher", "armed", "lease", "proof",
+                                     "busy", "no_bags", "skip_bag"])
+async def test_launch_preflight_fails_before_start(lab, failure):
+    if failure == "mem":
+        lab.robot.metrics.mem_available_mib = 899
+    if failure == "disk":
+        lab.robot.metrics.disk_free_mib = 1535
+    if failure == "hz":
+        lab.ros.camera_health_snapshot.hz = 4.99
+    if failure == "age":
+        lab.ros.camera_health_snapshot.age_sec = 1.01
+    if failure == "publisher":
+        lab.ros.competing_publishers = ["/JETAUTO_SAFETY_GATE", "/other"]
+    if failure == "armed":
+        lab.coord.state = "ARMED_MANUAL"
+    if failure == "lease":
+        lab.body["client_id"] = "observer"
+    if failure == "proof":
+        lab.body.pop("control_lease_id")
+    if failure == "busy":
+        lab.app.state.runner_manager.claims.acquire("other", ["gpu_model_slot"])
+    if failure == "no_bags":
+        lab.app.state.runner_manager.bag_manager = None
+    if failure == "skip_bag":
+        lab.body["record_bag"] = False
+    response = await lab.client.post(PROFILE + "/launch", json=lab.body)
+    assert response.status_code == 409
+    assert not lab.robot.jobs and not lab.ros.safety_cmds
+
+
+async def start(lab):
+    lab.robot.model_started.clear()
+    task = asyncio.create_task(lab.client.post(PROFILE + "/launch", json=lab.body))
+    await asyncio.wait_for(lab.robot.model_started.wait(), 2)
+    return task
+
+
+async def test_only_matching_real_ready_can_arm_and_stop_then_relaunch(lab):
+    lab.robot.metrics.mem_available_mib = 900
+    lab.robot.metrics.disk_free_mib = 1536
+    lab.ros.camera_health_snapshot.hz = 5
+    lab.ros.camera_health_snapshot.age_sec = 1
+    await lab.coord.on_robot_state(dict(state="DISARMED", session_epoch=0, generation_id=6))
+    for generation in [7, 8]:
+        task = await start(lab)
+        ids = lab.robot.ids
+        assert ids["generation_id"] == generation
+        for bad in (dict(state="LOADING"), dict(state="CONTEXT_FILLING"), dict(trial_id="wrong"),
+                    dict(generation_id=generation-1)):
+            await lab.ros._runner_status_cb(dict(ids, state="READY") | bad)
+            await asyncio.sleep(0)
+            assert not task.done() and lab.coord.state == "DISARMED"
+        assert not any(c["command"] == "ARM_AUTONOMOUS" for c in lab.ros.safety_cmds)
+        await lab.ros._runner_status_cb(dict(ids, state="READY"))
+        result = await asyncio.wait_for(task, 2)
+        assert result.status_code == 200 and result.json()["generation_id"] == generation
+        assert lab.coord.state == "ARMED_AUTONOMOUS"
+        assert lab.ros.safety_cmds[-1] == dict(ids, command="ARM_AUTONOMOUS", runner_ready=True,
+                                               sensor_healthy=True)
+        trial = ids["trial_id"]
+        stopped = await lab.client.post(f"/api/profiles/runs/{trial}/stop")
+        assert stopped.json()["stopped"] and lab.coord.state == "DISARMED"
+        assert all(job["state"] == "STOPPED" for job in lab.robot.jobs.values())
+        await lab.coord.on_robot_state(dict(state="DISARMED", session_epoch=0, generation_id=generation,
+                                            stamp_ms=2000 + generation))
+        lab.ros.safety_cmds.clear()
+
+
+async def test_lease_revoked_during_loading_prevents_arm(lab):
+    task = await start(lab)
+    await lab.coord.release_control("ctrl")
+    await lab.ros._runner_status_cb(dict(lab.robot.ids, state="READY"))
+    assert (await asyncio.wait_for(task, 2)).status_code == 409
+    assert not any(c["command"] == "ARM_AUTONOMOUS" for c in lab.ros.safety_cmds)
+    assert all(job["state"] == "STOPPED" for job in lab.robot.jobs.values())
+
+
+async def test_required_recorder_exit_faults_and_marks_trial(lab):
+    task = await start(lab)
+    await lab.ros._runner_status_cb(dict(lab.robot.ids, state="READY"))
+    result = await asyncio.wait_for(task, 2)
+    assert result.status_code == 200
+    trial = result.json()["trial_id"]
+    lab.robot.jobs["bag"]["state"] = "EXITED"
+    async with asyncio.timeout(2):
+        while lab.coord.state != "FAULT_LOCKED" or lab.robot.jobs[trial]["state"] != "STOPPED":
+            await asyncio.sleep(.01)
+    assert lab.coord.fault_reason == "Required bag recorder failed"
+    assert lab.app.state.runner_manager.trials[trial].state == "FAILED_RECORDING"
+    assert dict(command="FAULT", reason=lab.coord.fault_reason) in lab.ros.safety_cmds
+
+
+async def test_required_recorder_failure_while_loading_prevents_arm(lab):
+    task = await start(lab)
+    trial = lab.robot.ids["trial_id"]
+    lab.robot.jobs["bag"]["state"] = "EXITED"
+    result = await asyncio.wait_for(task, 2)
+    assert result.status_code == 409
+    assert lab.coord.state == "FAULT_LOCKED"
+    assert lab.coord.fault_reason == "Required bag recorder failed"
+    assert lab.app.state.runner_manager.trials[trial].state == "FAILED_RECORDING"
+    assert all(job["state"] == "STOPPED" for job in lab.robot.jobs.values())
+    assert not any(cmd["command"] == "ARM_AUTONOMOUS" for cmd in lab.ros.safety_cmds)
+
+
+@pytest.mark.parametrize("when", ["preflight", "after_ready"])
+async def test_required_lidar_health_rechecked_before_arm(lab, when):
+    task = await start(lab) if when == "after_ready" else None
+    lab.ros.get_topic_health = lambda topic: None
+    if task:
+        await lab.ros._runner_status_cb(dict(lab.robot.ids, state="READY"))
+        result = await asyncio.wait_for(task, 2)
+        assert all(job["state"] == "STOPPED" for job in lab.robot.jobs.values())
+    else:
+        result = await lab.client.post(PROFILE + "/launch", json=lab.body)
+        assert not lab.robot.jobs
+    assert result.status_code == 409
+    assert not any(cmd["command"] == "ARM_AUTONOMOUS" for cmd in lab.ros.safety_cmds)
+
+
+async def test_controller_start_in_flight_is_not_a_process_exit(lab):
+    run = lab.robot.run_supervisor_cmd
+    controller_pending, audited, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def delayed(payload):
+        if payload["action"] == "start_job" and payload["role"] == "controller":
+            controller_pending.set()
+            await release.wait()
+        result = await run(payload)
+        if payload["action"] == "reconcile_jobs" and controller_pending.is_set():
+            audited.set()
+        return result
+
+    lab.robot.run_supervisor_cmd = delayed
+    task = await start(lab)
+    await lab.ros._runner_status_cb(dict(lab.robot.ids, state="READY"))
+    try:
+        await asyncio.wait_for(audited.wait(), 2)
+        assert lab.coord.state == "DISARMED" and not task.done()
+    finally:
+        release.set()
+    assert (await asyncio.wait_for(task, 2)).status_code == 200
+    trial = lab.robot.ids["trial_id"]
+    await lab.client.post(f"/api/profiles/runs/{trial}/stop")
+    starts = [c for c in lab.robot.supervisor_cmds if c["action"] == "start_job"]
+    stops = [c for c in lab.robot.supervisor_cmds if c["action"] == "stop_job"]
+    assert [c["role"] for c in starts] == ["model", "controller"]
+    assert all(c["argv"][0] == "/usr/bin/python3" for c in starts)
+    assert [c["job_id"] for c in stops] == [starts[1]["job_id"], starts[0]["job_id"]]
+
+
+async def test_invalid_params_returns_error_response_shape(lab):
+    result = await lab.client.put("/api/robot/params", json=PARAMS | {"max_v": .35})
+    assert result.status_code == 422 and isinstance(result.json()["detail"], str)

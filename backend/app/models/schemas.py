@@ -1,4 +1,5 @@
 """Models following frozen OpenAPI contract revision 1."""
+from datetime import datetime
 from enum import StrEnum
 from typing import Literal, get_args
 
@@ -157,3 +158,156 @@ class ControlLeasePayload(BaseModel):
     session_epoch: int
     safety_state: SafetyState
     config_revision: int
+
+
+class CaptureGoalRequest(BaseModel, strict=True):
+    filename: str
+    topic: str = "/astra_cam/rgb/image_raw"
+    overwrite: bool = False
+
+
+class CaptureGoalResponse(BaseModel):
+    filename: str
+    saved_robot_path: str
+    preview_data_url: str | None = None
+    width: int | None = None
+    height: int | None = None
+    captured_at: datetime
+
+
+class RobotParamsResponse(BaseModel):
+    max_v: float
+    max_w: float
+    frame_rate: float
+    config_revision: int
+    editable: bool
+    robot_yaml_path: str
+
+
+class RobotParamsUpdateRequest(BaseModel, strict=True):
+    max_v: float = Field(ge=0.05, le=0.22)
+    max_w: float = Field(ge=0.10, le=0.55)
+    frame_rate: float = Field(ge=1.0, le=10.0)
+
+
+class ProfileSummary(BaseModel):
+    id: str
+    name: str = Field(default_factory=str)
+    category: str = Field(default_factory=str)
+    schema_version: str
+    adapter_type: str
+    execution_target: Literal["robot", "local_pc"]
+    recording_policy: Literal["required", "optional", "none"]
+    resource_claims: list[str] = Field(default_factory=list)
+    bag_preset: str | None = None
+
+
+class ProfileListResponse(BaseModel):
+    profiles: list[ProfileSummary]
+
+
+class SelectOption(BaseModel):
+    label: str
+    value: str | int | float
+
+
+class ActionButton(BaseModel):
+    label: str = Field(default_factory=str)
+    endpoint: str = Field(default_factory=str)
+
+
+class ProfileParameterSpec(BaseModel):
+    key: str
+    label: str
+    description: str | None = None
+    widget: Literal["text", "integer", "number", "boolean", "select", "select_dynamic",
+                    "robot_file", "robot_dir", "local_file"]
+    default: str | int | float | bool
+    required: bool = False
+    min: float | None = None
+    max: float | None = None
+    step: float | None = None
+    source: str | None = None
+    root: str | None = None
+    allowed_extensions: list[str] = Field(default_factory=list)
+    options: list[SelectOption] = Field(default_factory=list)
+    action_button: ActionButton | None = None
+
+
+class ProfileSensorStreamSpec(BaseModel):
+    topic: str
+    msg_type: str
+    frame_id: str
+    encoding: str | None = None
+    unit: str | None = None
+
+
+class ProfileSensorContract(BaseModel):
+    streams: list[ProfileSensorStreamSpec] = Field(min_length=1)
+    max_timestamp_skew_sec: float = Field(gt=0)
+    sync_policy: Literal["approximate_time", "latest_fresh_drop_stale"] | None = None
+    on_sensor_loss: Literal["fault_lock", "soft_stop"]
+
+
+class ProfileDefinition(ProfileSummary):
+    schema_version: Literal["1.0"]
+    description: str | None = None
+    resource_claims: list[str] = Field(...)
+    preflight: dict
+    artifacts: dict | None = None
+    sensor_contract: ProfileSensorContract | None = None
+    ui_extension_id: str | None = None
+    processes: list[dict]
+    parameters: list[ProfileParameterSpec]
+
+
+class DynamicOption(BaseModel):
+    label: str
+    value: str
+
+
+class DynamicOptionsResponse(BaseModel):
+    source: str
+    options: list[DynamicOption]
+
+
+class WeightUploadResponse(BaseModel):
+    model_key: str
+    remote_path: str
+    sha256: str
+    size_bytes: int
+    registered_in_models_yaml: bool
+    robot_free_mib_after: int
+
+
+class ProfileLaunchRequest(BaseModel, strict=True):
+    client_id: str
+    parameters: dict[str, str | int | float | bool]
+    # Same private controller proof as ArmManualRequest and ClearLatchRequest.
+    control_lease_id: str | None = Field(default=None, repr=False)
+    record_bag: bool = True
+    bag_experiment_group: str = "default_exp"
+    bag_prefix: str = "run"
+    bag_tag: str = "vint"
+    pc_dest_dir: str | None = None
+    auto_delete_robot_copy: bool = False
+
+
+class TrialLaunchResponse(BaseModel):
+    trial_id: str
+    profile_id: str
+    generation_id: int
+    safety_state: SafetyState
+    bag_session_id: str | None = None
+    started_at: datetime
+
+
+class TrialStopRequest(BaseModel):
+    reason: str = "operator_stop"
+
+
+class TrialStopResponse(BaseModel):
+    trial_id: str
+    stopped: bool
+    safety_state: SafetyState
+    bag_session_id: str | None = None
