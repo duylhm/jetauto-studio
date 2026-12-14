@@ -29,6 +29,9 @@ class EvalRunner:
         self.coordinator, self.python_executable = coordinator, python_executable
         self._tasks: dict[str, asyncio.Task] = {}
         self._closed = False
+        self._admitting = 0
+        self._admit_idle = asyncio.Event()
+        self._admit_idle.set()
 
     async def _broadcast(self, frame):
         if self.coordinator:
@@ -71,33 +74,51 @@ class EvalRunner:
     async def _start(self, kind, inputs, options):
         if self._closed:
             raise HTTPException(409, 'Evaluation runner is shutting down')
-        script = self.scripts_dir / ('compare_vint_demo.py' if kind == 'compare' else 'extract_jetauto_bag.py')
-        if not script.is_file() or not inputs or any(not path.is_file() for path in inputs):
-            raise HTTPException(422, 'Evaluation script and input bags must exist')
-        job_id = 'eval-' + uuid4().hex
-        directory = self.jobs_dir / job_id
-        await asyncio.to_thread(directory.mkdir, parents=True)
-        argv = [self.python_executable, '-u', str(script), *options(directory)]
-        def prepare():
-            hashes = {str(path): sha256_file(path) for path in inputs}
-            now = utc_now()
-            manifest = RunManifest(job_id=job_id, script_path=str(script), script_sha256=sha256_file(script),
-                                   argv=argv, input_hashes=hashes, created_at=now)
-            with self.db.connect() as conn:
-                conn.execute('INSERT INTO eval_jobs (job_id,job_type,state,job_dir,request_json,created_at) VALUES (?,?,\'QUEUED\',?,?,?)',
-                    (job_id, kind, str(directory), json.dumps(argv[3:]), now))
-            self._manifest(directory, manifest)
-            return manifest, self._get(job_id)
+        self._admitting += 1
+        self._admit_idle.clear()
         try:
-            manifest, job = await asyncio.to_thread(prepare)
-        except OSError as exc:
-            raise HTTPException(422, 'Evaluation inputs are unreadable') from exc
-        await self._broadcast(dict(type='eval.status', job_id=job_id, job_type=kind, state='QUEUED', message='QUEUED'))
-        # The task owns its subprocess until it exits, including shutdown.
-        task = asyncio.create_task(self._run(job, manifest))
-        self._tasks[job_id] = task
-        task.add_done_callback(lambda finished: self._tasks.pop(job_id, None))
-        return job
+            script = self.scripts_dir / ('compare_vint_demo.py' if kind == 'compare' else 'extract_jetauto_bag.py')
+            if not script.is_file() or not inputs or any(not path.is_file() for path in inputs):
+                raise HTTPException(422, 'Evaluation script and input bags must exist')
+            job_id = 'eval-' + uuid4().hex
+            directory = self.jobs_dir / job_id
+            await asyncio.to_thread(directory.mkdir, parents=True)
+            argv = [self.python_executable, '-u', str(script), *options(directory)]
+            if self._closed:
+                try:
+                    await asyncio.to_thread(directory.rmdir)
+                except OSError:
+                    pass
+                raise HTTPException(409, 'Evaluation runner is shutting down')
+            def prepare():
+                hashes = {str(path): sha256_file(path) for path in inputs}
+                now = utc_now()
+                manifest = RunManifest(job_id=job_id, script_path=str(script), script_sha256=sha256_file(script),
+                                       argv=argv, input_hashes=hashes, created_at=now)
+                with self.db.connect() as conn:
+                    conn.execute('INSERT INTO eval_jobs (job_id,job_type,state,job_dir,request_json,created_at) VALUES (?,?,\'QUEUED\',?,?,?)',
+                        (job_id, kind, str(directory), json.dumps(argv[3:]), now))
+                self._manifest(directory, manifest)
+                return manifest, self._get(job_id)
+            try:
+                manifest, job = await asyncio.to_thread(prepare)
+            except OSError as exc:
+                raise HTTPException(422, 'Evaluation inputs are unreadable') from exc
+            await self._broadcast(dict(type='eval.status', job_id=job_id, job_type=kind, state='QUEUED', message='QUEUED'))
+            if self._closed:
+                manifest.termination_reason = 'cancelled'
+                await asyncio.to_thread(self._manifest, directory, manifest)
+                await self._state(job_id, 'FAILED', error_message='Backend shutdown cancelled evaluation')
+                raise HTTPException(409, 'Evaluation runner is shutting down')
+            # No await between the final shutdown check and task registration.
+            task = asyncio.create_task(self._run(job, manifest))
+            self._tasks[job_id] = task
+            task.add_done_callback(lambda finished: self._tasks.pop(job_id, None))
+            return job
+        finally:
+            self._admitting -= 1
+            if self._admitting == 0:
+                self._admit_idle.set()
 
     @staticmethod
     def _positive(*values):
@@ -255,6 +276,7 @@ class EvalRunner:
 
     async def close(self):
         self._closed = True
+        await self._admit_idle.wait()
         pending = list(self._tasks.items())
         for _, task in pending:
             task.cancel()

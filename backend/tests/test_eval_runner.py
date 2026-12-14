@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.db import StudioDB
@@ -149,6 +150,62 @@ async def test_shutdown_marks_jobs_failed_and_finishes_manifests(tmp_path, wait_
     assert detail.job.state == 'FAILED'
     assert detail.run_manifest.termination_reason == 'cancelled'
     assert detail.job.completed_at
+
+
+@pytest.mark.asyncio
+async def test_concurrent_start_paused_in_queued_broadcast_during_close_never_escapes_shutdown(tmp_path, monkeypatch):
+    queued, release, closing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class PausedEvents:
+        async def broadcast(self, frame):
+            if frame.get('state') == 'QUEUED':
+                queued.set()
+                await release.wait()
+
+    runner = setup_runner(tmp_path, PausedEvents())
+    bag = tmp_path / 'input.bag'
+    bag.write_bytes(b'input')
+    spawned = []
+    original_spawn = asyncio.create_subprocess_exec
+
+    async def track_spawn(*args, **kwargs):
+        spawned.append(args)
+        return await original_spawn(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', track_spawn)
+
+    async def close():
+        closing.set()
+        await runner.close()
+
+    start = asyncio.create_task(runner.start_compare(bag, bag))
+    shutdown = None
+    try:
+        async with asyncio.timeout(10):
+            await queued.wait()
+            shutdown = asyncio.create_task(close())
+            # close() sets _closed before its first await; no timing sleeps.
+            await closing.wait()
+            release.set()
+            result, _ = await asyncio.gather(start, shutdown, return_exceptions=True)
+        assert isinstance(result, HTTPException) and result.status_code == 409
+        assert shutdown.exception() is None
+        assert runner._tasks == {}
+        assert spawned == []
+        with runner.db.connect() as conn:
+            rows = conn.execute('SELECT job_id FROM eval_jobs').fetchall()
+        assert len(rows) == 1
+        detail = await runner.get_detail(rows[0]['job_id'])
+        assert detail.job.state == 'FAILED'
+        assert detail.job.completed_at
+        assert detail.job.error_message == 'Backend shutdown cancelled evaluation'
+        assert detail.run_manifest.termination_reason == 'cancelled'
+        manifest = json.loads((Path(detail.job.job_dir) / 'run_manifest.json').read_text())
+        assert manifest['termination_reason'] == 'cancelled'
+    finally:
+        release.set()
+        await asyncio.gather(start, *([shutdown] if shutdown else []), return_exceptions=True)
+        await runner.close()
 
 
 @pytest.mark.asyncio
