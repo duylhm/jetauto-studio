@@ -4,8 +4,19 @@ import { useStudioStore } from "../stores/studioStore";
 import type { RobotStatusResponse } from "../types/contracts";
 import { cameraHealth } from "./TopSafetyBar";
 
-const rgb = "/astra_cam/rgb/image_raw";
-const depth = "/astra_cam/depth/image_raw";
+const defaultPrefix = "/astra_cam";
+
+function cameraPrefix(status: RobotStatusResponse | null): string {
+  const address = status?.video_stream_url;
+  if (!address) return defaultPrefix;
+  try {
+    const topic = new URL(address).searchParams.get("topic") ?? "";
+    if (topic.startsWith("/depth_cam/")) return "/depth_cam";
+  } catch {
+    return defaultPrefix;
+  }
+  return defaultPrefix;
+}
 
 function previewUrl(status: RobotStatusResponse | null, topic: string) {
   if (!status?.connected) return null;
@@ -33,13 +44,17 @@ function Preview({ url }: { url: string }) {
 }
 
 export function CameraFeed() {
-  const [topic, setTopic] = useState(rgb);
+  const [streamKind, setStreamKind] = useState<"rgb" | "depth">("rgb");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const online = useStudioStore(s => s.wsConnected);
   const status = useStudioStore(s => s.robotStatus);
   const health = useStudioStore(s => s.robotHealth);
   const age = useStudioStore(s => s.effectiveCameraAgeSec);
+  const prefix = cameraPrefix(status);
+  const rgb = `${prefix}/rgb/image_raw`;
+  const depth = `${prefix}/depth/image_raw`;
+  const topic = streamKind === "depth" ? depth : rgb;
   const fault = health && cameraHealth(health.camera_hz, age, health.camera_status) === "fault";
   const url = health?.connected === false ? null : previewUrl(status, topic);
 
@@ -58,7 +73,7 @@ export function CameraFeed() {
   return <section className="flex min-w-0 flex-col">
     <div className="instrument-header">
       <h2><Camera size={17} />Camera feed</h2>
-      <select className="max-w-36" aria-label="Camera topic" value={topic} onChange={e => setTopic(e.target.value)}>
+      <select className="max-w-36" aria-label="Camera topic" value={topic} onChange={e => setStreamKind(e.target.value === depth ? "depth" : "rgb")}>
         <option value={rgb}>RGB</option>
         <option value={depth}>Depth</option>
       </select>

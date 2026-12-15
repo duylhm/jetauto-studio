@@ -1,5 +1,6 @@
 """Protected robot connection and bringup operations."""
 from datetime import datetime, timezone
+import logging
 from fastapi import APIRouter, Request, HTTPException
 from app.models.schemas import (RobotConnectRequest, RobotStatusResponse, RestartRosRequest,
                                 RestartRosResponse, ErrorResponse)
@@ -7,8 +8,10 @@ from app.security import PROTECTED_RESPONSES
 from app.models.schemas import (CaptureGoalRequest, CaptureGoalResponse, RobotParamsResponse,
                                 RobotParamsUpdateRequest, SafetyState)
 from app.services.profile_registry import PathContainmentError, robot_path
+from app.services.rosbridge_client import robot_stamp
 from app.services.sftp_transfer import GOALS, ROBOT, read_config, replace_config
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix='/api/robot', tags=['robot'], responses=PROTECTED_RESPONSES)
 
 
@@ -17,23 +20,51 @@ router = APIRouter(prefix='/api/robot', tags=['robot'], responses=PROTECTED_RESP
 async def connect_robot(body: RobotConnectRequest, request: Request):
     coord = request.app.state.safety_coordinator
     await coord.disarm(reason='ssh_reconnect')
+    step = 'ssh'
     try:
         await coord.rosbridge.disconnect()
         await coord.transport.connect(**body.model_dump(include={'host', 'port', 'username', 'auth_mode', 'key_path', 'password'}))
+        step = 'ssh_tunnel'
         port = await coord.transport.open_local_tunnel(body.rosbridge_remote_port)
+        step = 'rosbridge'
         await coord.rosbridge.connect(f'ws://127.0.0.1:{port}')
         if hasattr(coord.rosbridge, 'wait_for_safety_state'):
-            await coord.rosbridge.wait_for_safety_state()
+            step = 'safety_gate'
+            if coord.rosbridge.latest_robot_safety_state is None:
+                for attempt in range(4):
+                    try:
+                        await coord.rosbridge.wait_for_safety_state(timeout=1.2)
+                        break
+                    except TimeoutError:
+                        if attempt < 3 and hasattr(coord.rosbridge, 'publish_safety_cmd'):
+                            await coord.rosbridge.publish_safety_cmd('RECONNECT')
+                        else:
+                            raise
+            else:
+                await coord.rosbridge.wait_for_safety_state(timeout=1.2)
+        if hasattr(coord.rosbridge, 'query_robot_time') and hasattr(coord.rosbridge, 'sync_clock_offset'):
+            robot_now = await coord.rosbridge.query_robot_time()
+            if robot_now is not None:
+                coord.rosbridge.sync_clock_offset(robot_now)
         await coord.on_reconnect(coord.rosbridge.latest_robot_safety_state)
-        coord.video_stream_url = f'http://{body.host}:{body.video_port}/stream?topic=/astra_cam/rgb/image_raw&type=mjpeg'
+        rgb_topic = '/astra_cam/rgb/image_raw'
+        if hasattr(coord.rosbridge, 'query_topics'):
+            try:
+                topics = set(await coord.rosbridge.query_topics())
+                if rgb_topic not in topics and '/depth_cam/rgb/image_raw' in topics:
+                    rgb_topic = '/depth_cam/rgb/image_raw'
+            except Exception:
+                pass
+        coord.video_stream_url = f'http://{body.host}:{body.video_port}/stream?topic={rgb_topic}&type=mjpeg'
         return await coord.robot_status()
     except Exception as exc:
+        logger.warning('Robot connection failed at step=%s (%s: %s)', step, type(exc).__name__, exc)
         await coord.disarm(reason='connect_failed')
         try:
             await coord.rosbridge.disconnect()
         finally:
             await coord.transport.disconnect()
-        raise HTTPException(502, 'Robot connection failed') from exc
+        raise HTTPException(502, f'Robot connection failed ({step}: {type(exc).__name__})') from exc
 
 
 @router.post('/disconnect', operation_id='disconnectRobot', response_model=RobotStatusResponse)

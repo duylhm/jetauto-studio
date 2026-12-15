@@ -649,6 +649,7 @@ def run_ros_node():
 
     rate = rospy.Rate(GATE_LOOP_HZ)
     last_published_state = gate.state
+    ticks_since_state_pub = 0
     while not rospy.is_shutdown():
         vx, vy, wz = gate.tick()
         twist = Twist()
@@ -660,8 +661,10 @@ def run_ros_node():
         twist.angular.z = wz
         cmd_pub.publish(twist)
 
-        if gate.state != last_published_state:
+        ticks_since_state_pub += 1
+        if gate.state != last_published_state or ticks_since_state_pub >= 10:
             last_published_state = gate.state
+            ticks_since_state_pub = 0
             publish_state()
         rate.sleep()
 

@@ -14,8 +14,18 @@ from app.models.schemas import TopicHealthStatus
 # Astra publishes CameraInfo with the RGB frame stamp. Keep raw pixels off
 # the safety tunnel. The robot's inference watchdog still checks Image itself.
 CAMERA = '/astra_cam/rgb/camera_info'
+CAMERA_FALLBACK = '/depth_cam/rgb/camera_info'
 PREFIX = '/jetauto_studio/'
 MAX_CLOCK_SKEW_SEC = 0.05
+TOPIC_TYPES = {
+    PREFIX + 'safety_state': 'std_msgs/String',
+    PREFIX + 'runner_status': 'std_msgs/String',
+    '/odom': 'nav_msgs/Odometry',
+    '/scan': 'sensor_msgs/LaserScan',
+    '/waypoint': 'std_msgs/Float32MultiArray',
+    CAMERA: 'sensor_msgs/CameraInfo',
+    CAMERA_FALLBACK: 'sensor_msgs/CameraInfo',
+}
 
 
 def robot_stamp(data):
@@ -50,6 +60,8 @@ class RosbridgeClient:
         self._stagnant = False
         self._fault_pc_mono = None
         self._fault_robot_stamp = 0.0
+        self._robot_clock_offset = 0.0
+        self._active_camera_info = CAMERA
         self.frame_count = 0
         self._fallback_extrinsics = self._load_extrinsics(
             extrinsics_path if extrinsics_path is not None else
@@ -99,24 +111,27 @@ class RosbridgeClient:
         self._last_stamp = self._last_fresh = None
         self._stagnant = False
         self.latest_robot_safety_state = None
+        self._robot_clock_offset = 0.0
+        self._active_camera_info = CAMERA
         self.frame_count = 0
         self._transforms.clear()
         self._scan_frame = ''
         self._telemetry.update(odom=None, scan=None, waypoint=None, extrinsics=dict(self._fallback_extrinsics))
         self._last_radar = float('-inf')
-        self._ws = await websockets.connect(url, open_timeout=5, max_size=16 * 1024 * 1024)
+        # ROS1 Melodic rosbridge_server (Autobahn/Twisted on Python 2.7) drops frames
+        # when permessage-deflate compression is negotiated by Python websockets.
+        self._ws = await websockets.connect(url, open_timeout=5, max_size=16 * 1024 * 1024, compression=None)
         self.is_connected = True
         self._reader = asyncio.create_task(self._receive())
         try:
-            for topic in (PREFIX + 'safety_state', '/odom', '/scan', '/waypoint', CAMERA, PREFIX + 'runner_status'):
-                subscription = {'op': 'subscribe', 'topic': topic, 'queue_length': 1,
+            for topic in (PREFIX + 'safety_state', '/odom', '/scan', '/waypoint', CAMERA, CAMERA_FALLBACK, PREFIX + 'runner_status'):
+                subscription = {'op': 'subscribe', 'topic': topic, 'type': TOPIC_TYPES[topic], 'queue_length': 1,
                                 'throttle_rate': 100 if topic in ('/odom', '/scan', '/waypoint') else 0}
-                if topic == CAMERA:
-                    subscription['type'] = 'sensor_msgs/CameraInfo'
                 await self._send(subscription)
-            for topic in ('/tf', '/tf_static'):
-                await self._send({'op': 'subscribe', 'topic': topic, 'type': 'tf2_msgs/TFMessage',
-                                  'queue_length': 10, 'throttle_rate': 0})
+            await self._send({'op': 'subscribe', 'topic': '/tf', 'type': 'tf2_msgs/TFMessage',
+                              'queue_length': 1, 'throttle_rate': 500})
+            await self._send({'op': 'subscribe', 'topic': '/tf_static', 'type': 'tf2_msgs/TFMessage',
+                              'queue_length': 10, 'throttle_rate': 0})
             for topic in (PREFIX + 'cmd_vel_teleop', PREFIX + 'safety_cmd'):
                 await self._send({'op': 'advertise', 'topic': topic, 'type': 'std_msgs/String'})
         except Exception:
@@ -152,6 +167,31 @@ class RosbridgeClient:
     async def query_nodes(self):
         return await self._query_rosapi('nodes', {})
 
+    async def query_topics(self):
+        return await self._query_rosapi('topics', {})
+
+    async def query_robot_time(self):
+        request_id = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        try:
+            await self._send({'op': 'call_service', 'service': '/rosapi/get_time', 'id': request_id, 'args': {}})
+            packet = await asyncio.wait_for(future, 5)
+            t = packet.get('values', {}).get('time')
+            if isinstance(t, dict) and type(t.get('secs')) is int and type(t.get('nsecs')) is int:
+                return t['secs'] + t['nsecs'] / 1e9
+        except Exception:
+            return None
+        finally:
+            self._pending.pop(request_id, None)
+        return None
+
+    def sync_clock_offset(self, robot_wall_sec):
+        if type(robot_wall_sec) in (int, float) and math.isfinite(robot_wall_sec) and robot_wall_sec > 0:
+            offset = float(robot_wall_sec) - float(self._wall_clock())
+            if abs(offset) > MAX_CLOCK_SKEW_SEC:
+                self._robot_clock_offset = offset
+
     async def _query_rosapi(self, name, args):
         request_id = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
@@ -159,7 +199,7 @@ class RosbridgeClient:
         try:
             await self._send({'op': 'call_service', 'service': '/rosapi/' + name, 'id': request_id,
                               'args': args})
-            packet = await asyncio.wait_for(future, 2)
+            packet = await asyncio.wait_for(future, 5)
             if not packet.get('result', True) or not isinstance(packet.get('values', {}).get(name), list):
                 raise ConnectionError('ROS audit unavailable')
             return packet['values'][name]
@@ -256,7 +296,7 @@ class RosbridgeClient:
         if self._fault_pc_mono is not None and (
                 arrival <= self._fault_pc_mono or stamp <= self._fault_robot_stamp):
             return
-        delay = self._wall_clock() - stamp
+        delay = (self._wall_clock() + self._robot_clock_offset) - stamp
         if not math.isfinite(delay) or delay < -MAX_CLOCK_SKEW_SEC:
             return
         self._stagnant = False
@@ -279,6 +319,10 @@ class RosbridgeClient:
                         continue
                     topic, msg = packet.get('topic'), packet.get('msg', {})
                     if topic == CAMERA:
+                        self._active_camera_info = CAMERA
+                        self._observe_camera(msg)
+                    elif topic == CAMERA_FALLBACK and (self._active_camera_info == CAMERA_FALLBACK or self.frame_count == 0):
+                        self._active_camera_info = CAMERA_FALLBACK
                         self._observe_camera(msg)
                     elif topic in (PREFIX + 'safety_state', PREFIX + 'runner_status'):
                         data = json.loads(msg['data'])
