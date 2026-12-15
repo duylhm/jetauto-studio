@@ -1,10 +1,10 @@
 @echo off
-setlocal
+setlocal enabledelayedexpansion
 title JetAuto Lab Studio v1
 cd /d "%~dp0"
 
 where pwsh >nul 2>&1
-if %errorlevel%==0 (
+if !errorlevel!==0 (
     pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start.ps1" %*
 ) else if exist "%ProgramFiles%\PowerShell\7\pwsh.exe" (
     "%ProgramFiles%\PowerShell\7\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start.ps1" %*
@@ -12,10 +12,10 @@ if %errorlevel%==0 (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start.ps1" %*
 )
 
-if errorlevel 1 (
-    set "RC=%errorlevel%"
+set "RC=!errorlevel!"
+if not "!RC!"=="0" (
     echo.
-    echo [JetAuto Lab Studio] Khoi chay that bai - exit code %RC%. Nhan phim bat ky de dong...
+    echo [JetAuto Lab Studio] Khoi chay that bai - exit code !RC!. Nhan phim bat ky de dong...
     pause >nul
-    exit /b %RC%
+    exit /b !RC!
 )

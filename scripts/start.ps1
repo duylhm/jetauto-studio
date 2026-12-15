@@ -60,6 +60,94 @@ function Wait-HttpOk {
     throw "Timed out after ${TimeoutSec}s waiting for 200 OK from '$Url'."
 }
 
+function Get-ExistingStudioHealth {
+    try {
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:8000/api/system/health" -Method Get -TimeoutSec 1 -UseBasicParsing
+        if ($resp.StatusCode -eq 200) {
+            return ($resp.Content | ConvertFrom-Json)
+        }
+    }
+    catch {
+        return $null
+    }
+    return $null
+}
+
+function Get-AncestorPids {
+    param([int]$StartPid)
+    $all = @{}
+    foreach ($p in (Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId)) {
+        $all[[int]$p.ProcessId] = [int]$p.ParentProcessId
+    }
+    $ancestors = [System.Collections.Generic.HashSet[int]]::new()
+    $cur = $StartPid
+    while ($cur -gt 0 -and -not $ancestors.Contains($cur)) {
+        [void]$ancestors.Add($cur)
+        if ($all.ContainsKey($cur)) {
+            $cur = $all[$cur]
+        }
+        else {
+            break
+        }
+    }
+    return $ancestors
+}
+
+function Stop-ExistingIdleStudio {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [Parameter(Mandatory = $true)][object]$Health
+    )
+    $state = [string]$Health.safety_state
+    if ($state -like "ARMED_*") {
+        throw "JetAuto Lab Studio is currently $state (PID $($Health.pid)). Disarm the robot in the running session before launching again."
+    }
+
+    Write-Host "Found idle JetAuto Lab Studio instance (PID $($Health.pid), state=$state). Stopping old session..." -ForegroundColor Yellow
+
+    $ancestors = Get-AncestorPids -StartPid $PID
+    $repoEscaped = [regex]::Escape($RepoRoot)
+    $targets = @(Get-CimInstance Win32_Process | Where-Object {
+        -not $ancestors.Contains([int]$_.ProcessId) -and
+        $null -ne $_.CommandLine -and
+        $_.CommandLine -match $repoEscaped -and
+        $_.CommandLine -match '(-File\s+["'']?[^"'']*scripts[\\/]start\.ps1|scripts[\\/]run_backend\.py|vite[\\/]bin[\\/]vite\.js)'
+    })
+
+    $pidsToStop = [System.Collections.Generic.HashSet[int]]::new()
+    foreach ($proc in $targets) {
+        [void]$pidsToStop.Add([int]$proc.ProcessId)
+    }
+    if ($null -ne $Health.pid -and -not $ancestors.Contains([int]$Health.pid)) {
+        [void]$pidsToStop.Add([int]$Health.pid)
+    }
+
+    foreach ($targetPid in $pidsToStop) {
+        try {
+            & taskkill.exe /PID $targetPid /T /F *> $null
+        }
+        catch {}
+    }
+
+    $deadline = [DateTime]::UtcNow.AddSeconds(6)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if ($null -eq (Get-ExistingStudioHealth)) {
+            Start-Sleep -Milliseconds 300
+            return
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    throw "Timed out waiting for previous JetAuto Lab Studio instance (PID $($Health.pid)) to exit."
+}
+
+$existingHealth = Get-ExistingStudioHealth
+if ($null -ne $existingHealth) {
+    if ($SmokeTest) {
+        throw "Existing JetAuto Lab Studio instance is running (PID $($existingHealth.pid), state=$($existingHealth.safety_state)). Stop it before running -SmokeTest."
+    }
+    Stop-ExistingIdleStudio -RepoRoot $repoRoot -Health $existingHealth
+}
+
 $tokenBytes = [byte[]]::new(32)
 [System.Security.Cryptography.RandomNumberGenerator]::Fill($tokenBytes)
 $sessionToken = [System.Convert]::ToHexString($tokenBytes).ToLowerInvariant()
